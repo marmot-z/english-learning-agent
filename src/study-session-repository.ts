@@ -108,7 +108,7 @@ export function createStudySessionRepository(database: DatabaseSync) {
 
     if (result) {
       // Prepared content is immutable, so action receipts need only mutable state.
-      result.words = current.words;
+      result.words = result.status === 'preparing' ? current.words.slice(0, result.currentIndex) : current.words;
     }
 
     return result;
@@ -223,13 +223,61 @@ export function createStudySessionRepository(database: DatabaseSync) {
         assertBook(userId, snapshot.bookId, snapshot.bookRevision);
         const session = owned(userId, sessionId);
 
-        if (session.status !== 'preparing' || JSON.stringify(words.map((word) => word.topicId)) !== JSON.stringify(session.topicIds)) {
+        if (
+          session.status !== 'preparing' ||
+          !words.length ||
+          JSON.stringify(words.map((word) => word.topicId)) !== JSON.stringify(session.topicIds.slice(0, words.length))
+        ) {
           throw new RequestError(409, '准备批次已变化，请重新加载');
         }
 
         session.words = words;
         initializeWord(session);
         session.revision++;
+        persist(session);
+
+        return session;
+      });
+    },
+
+    preparationTarget(userId: number, bookRevision: number, sessionId: string, topicId: number): StudySession {
+      const session = owned(userId, sessionId);
+      assertBook(userId, session.bookId, bookRevision);
+      const index = session.topicIds.indexOf(topicId);
+
+      if (session.status === 'completed' || index < session.currentIndex || index > session.currentIndex + 1 || index < 0) {
+        throw new RequestError(409, '只能准备当前单词或下一个单词，请重新加载');
+      }
+
+      if (index > session.words.length) {
+        throw new RequestError(409, '请先准备当前单词');
+      }
+
+      return session;
+    },
+
+    savePreparedWord(userId: number, snapshot: PreparationSnapshot, sessionId: string, word: PreparedWord): StudySession {
+      return transaction(() => {
+        assertBook(userId, snapshot.bookId, snapshot.bookRevision);
+        const session = owned(userId, sessionId);
+        const index = session.topicIds.indexOf(word.topicId);
+
+        if (index < 0 || index > session.words.length || session.status === 'completed') {
+          throw new RequestError(409, '准备批次已变化，请重新加载');
+        }
+
+        if (session.words[index]) {
+          return session;
+        }
+
+        // Merge into the latest state so background preparation never overwrites answers or grading.
+        session.words.push(word);
+
+        if (session.status === 'preparing' && session.currentIndex === index) {
+          initializeWord(session);
+          session.revision++;
+        }
+
         persist(session);
 
         return session;

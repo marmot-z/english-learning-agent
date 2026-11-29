@@ -77,6 +77,7 @@ export interface PreparationResult {
   succeeded: number;
   failed: number;
   complete: boolean;
+  readyToStudy: boolean;
 }
 
 export type PreparationUpdate =

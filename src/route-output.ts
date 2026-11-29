@@ -3,7 +3,11 @@ import { RequestError } from './request-error.js';
 import type { RouteResult } from './route-types.js';
 
 const routeResult = z.strictObject({
-  rationale: z.string().trim().min(1),
+  rationale: z.string().trim().min(1).transform((text) => {
+    const characters = [...text];
+
+    return characters.length > 100 ? `${characters.slice(0, 99).join('')}…` : text;
+  }),
   topicIds: z.array(z.number().int().positive()),
 });
 

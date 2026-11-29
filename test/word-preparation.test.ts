@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -13,6 +14,7 @@ import { createAgentServer } from '../src/agent-server.js';
 import { openProfileRepository } from '../src/profile-repository.js';
 import { createWordGenerator } from '../src/word-generator.js';
 import type { AiContent } from '../src/word-content.js';
+import type { StudyAction } from '../src/study-session.js';
 
 const content = (): AiContent => ({
   commonMeanings: [{ partOfSpeech: 'v.', chinese: '避免' }],
@@ -172,9 +174,8 @@ async function fixture(t: TestContext, timeout = 2000) {
       );
 
     if (state.modelMode === 'hold') {
-      chunk('{"words":[');
-
-      return;
+      chunk('');
+      await new Promise<void>((resolve) => events.once('release_model', resolve));
     }
 
     const words = input.words
@@ -234,182 +235,241 @@ async function fixture(t: TestContext, timeout = 2000) {
       )
       .run(userId, bookId, topicId, count);
 
-  return { state, profiles, database, request, prepare, seed, events };
+  const prepareWord = (topicId: number, signal?: AbortSignal, bookRevision = profiles.find(1)!.bookRevision) =>
+    request('/study-session/prepare-word', { sessionId: profiles.sessions.current(1, 77)!.id, bookRevision, topicId }, 'user-a', signal);
+
+  return { state, profiles, database, request, prepare, prepareWord, seed, events };
 }
 
-test('selects in route order, isolates learned records, loads at most three details and uses one batch model call', async (t) => {
+function finishCurrent(f: Awaited<ReturnType<typeof fixture>>) {
+  let session = f.profiles.sessions.current(1, 77)!;
+  const context = () => ({
+    sessionId: session.id,
+    bookRevision: f.profiles.find(1)!.bookRevision,
+    expectedRevision: session.revision,
+    actionId: randomUUID(),
+  });
+  const act = (action: object) => {
+    session = f.profiles.sessions.action(1, { ...context(), ...action } as StudyAction);
+  };
+  act({ type: 'next' });
+  act({ type: 'next' });
+  act({ type: 'spell', answer: session.words[session.currentIndex]!.details.word });
+  const command = { ...context(), answers: { 'usage-1': 'She avoids drinking coffee at night.' } };
+  const grading = f.profiles.sessions.beginGrade(1, command);
+  session = f.profiles.sessions.finishGrade(1, command, grading.session.revision, {
+    results: [{ collocationId: 'usage-1', grade: 'perfect', feedback: '正确', suggestedEn: 'She avoids drinking coffee at night.' }],
+  });
+  act({ type: 'next' });
+  act({ type: 'skip', reason: 'missing_resource' });
+
+  return session;
+}
+
+test('selects the whole fixed batch but loads and generates only the first word', async (t) => {
   const f = await fixture(t);
   f.seed(1, 77, 2, 1);
   f.seed(1, 88, 4, 1);
   f.seed(2, 77, 3, 1);
-  f.seed(1, 77, 1, 0);
+  f.seed(1, 77, 4, 0);
   const result = frames(await (await f.prepare()).text());
   assert.deepEqual(result[0], { type: 'selected', topicIds: [4, 3, 1, 5] });
   assert.deepEqual(result.at(-1), {
-    type: 'done',
-    sessionId: result.at(-1)?.sessionId,
-    topicIds: [4, 3, 1, 5],
-    succeeded: 4,
-    failed: 0,
-    complete: true,
+    type: 'done', sessionId: result.at(-1)?.sessionId, topicIds: [4, 3, 1, 5],
+    succeeded: 1, failed: 0, complete: false, readyToStudy: true,
   });
-  assert.equal(f.state.maxDetails, 3);
-  assert.deepEqual(
-    f.state.modelRequests.map((input) => input.words.map((word) => word.topicId)),
-    [[4, 3, 1, 5]],
-  );
-  const row = f.database.prepare('SELECT * FROM user_agent_word_learning WHERE user_id = 1 AND book_id = 77 AND topic_id = 1').get();
+  assert.deepEqual(f.state.detailCalls, [4]);
+  assert.deepEqual(f.state.modelRequests.map((input) => input.words.map((word) => word.topicId)), [[4]]);
+  assert.equal(f.profiles.sessions.current(1, 77)?.status, 'learning');
+  const row = f.database.prepare('SELECT * FROM user_agent_word_learning WHERE user_id = 1 AND book_id = 77 AND topic_id = 4').get();
   assert.equal(row?.learning_count, 0);
   assert.equal(row?.error_count, 3);
   assert.equal(row?.created_at, 'original-created');
-  assert.notEqual(row?.updated_at, 'original-updated');
   assert.equal(f.database.prepare('SELECT count(*) AS n FROM user_agent_word_learning WHERE topic_id = 99999').get()?.n, 0);
   const ready = result.find((event) => event.type === 'word_ready')?.word as { details: { audioUs: string; accentUk: string } };
   assert.equal(ready.details.audioUs, 'https://7n.bczcdn.com/audio.mp3');
   assert.equal(ready.details.accentUk, '');
-  const calls = f.state.detailCalls.length;
-  assert.equal(frames(await (await f.prepare()).text()).at(-1)?.complete, true);
-  assert.equal(f.state.detailCalls.length, calls);
+  const restored = frames(await (await f.prepare()).text());
+  assert.equal(restored.filter((event) => event.type === 'word_ready').length, 1);
+  assert.equal(restored.at(-1)?.readyToStudy, true);
+  assert.equal(f.state.detailCalls.length, 1);
   assert.equal(f.state.modelRequests.length, 1);
 });
 
-test('preserves valid items and retries only missing, duplicated or invalid AI items without replacement', async (t) => {
+test('prepares only the next word, preserves action revisions, and reuses prepared content', async (t) => {
   const f = await fixture(t);
-  f.state.partialIds.add(2);
-  f.state.invalidIds.add(3);
-  f.state.duplicateIds.add(1);
-  const first = frames(await (await f.prepare()).text());
-  assert.deepEqual(first.at(-1), {
-    type: 'done',
-    sessionId: first.at(-1)?.sessionId,
-    topicIds: [4, 2, 3, 1],
-    succeeded: 1,
-    failed: 3,
-    complete: false,
-  });
-  assert.equal(first.filter((event) => event.type === 'word_error').length, 3);
-  f.state.partialIds.clear();
-  f.state.invalidIds.clear();
-  f.state.duplicateIds.clear();
-  assert.equal(frames(await (await f.prepare()).text()).at(-1)?.complete, true);
-  assert.deepEqual(
-    f.state.modelRequests[1]?.words.map((word) => word.topicId),
-    [2, 3, 1],
-  );
-  assert.equal(f.state.detailCalls.length, 4);
+  await (await f.prepare()).text();
+  const before = f.profiles.sessions.current(1, 77)!;
+  const result = frames(await (await f.prepareWord(2)).text());
+  assert.equal(result.at(-1)?.sessionId, before.id);
+  assert.equal((result.at(-1)?.word as { topicId: number }).topicId, 2);
+  const after = f.profiles.sessions.current(1, 77)!;
+  assert.deepEqual(after.words.map((word) => word.topicId), [4, 2]);
+  assert.equal(after.revision, before.revision);
+  assert.equal(after.stage, before.stage);
+  assert.deepEqual(f.state.modelRequests.map((input) => input.words.map((word) => word.topicId)), [[4], [2]]);
+  await (await f.prepareWord(2)).text();
+  assert.equal(f.state.modelRequests.length, 2);
+  assert.equal((await f.prepareWord(3)).status, 409);
+  assert.equal(f.profiles.learnedCount(1, 77), 0);
 });
 
-test('keeps detail failures in place, validates returned identity, and reuses other successful words', async (t) => {
+test('waits for an unprepared current word and never completes the batch early', async (t) => {
   const f = await fixture(t);
-  f.state.failDetails.add(2);
-  f.state.mismatchedDetails.add(3);
-  f.state.missingKeys.add(1);
-  assert.equal(frames(await (await f.prepare()).text()).at(-1)?.failed, 3);
-  assert.deepEqual(
-    f.state.modelRequests[0]?.words.map((word) => word.topicId),
-    [4],
-  );
-  f.state.failDetails.clear();
-  f.state.mismatchedDetails.clear();
-  f.state.missingKeys.clear();
-  assert.equal(frames(await (await f.prepare()).text()).at(-1)?.complete, true);
-  assert.deepEqual(
-    f.state.modelRequests[1]?.words.map((word) => word.topicId),
-    [2, 3, 1],
-  );
+  f.profiles.savePlan(1, 2, 0);
+  await (await f.prepare()).text();
+  const waiting = finishCurrent(f);
+  assert.equal(waiting.currentIndex, 1);
+  assert.equal(waiting.status, 'preparing');
+  assert.equal(waiting.stage, 'basic');
+  assert.equal(f.profiles.learnedCount(1, 77), 1);
+  await (await f.prepareWord(2)).text();
+  const ready = f.profiles.sessions.current(1, 77)!;
+  assert.equal(ready.status, 'learning');
+  assert.equal(ready.revision, waiting.revision + 1);
+  assert.equal(ready.spellingMask.length, 'word2'.length);
+  assert.deepEqual(Object.keys(ready.translations), ['usage-1']);
+  assert.equal(finishCurrent(f).status, 'completed');
+  assert.equal(f.profiles.learnedCount(1, 77), 2);
 });
 
-test('invalid JSON, truncation and model failures retain details and never persist unchecked AI content', async (t) => {
-  for (const mode of ['bad_json', 'length', 'error']) {
-    await t.test(mode, async (t) => {
+test('resuming preparation emits the ready prefix before loading the waiting current word', async (t) => {
+  const f = await fixture(t);
+  await (await f.prepare()).text();
+  finishCurrent(f);
+  const result = frames(await (await f.prepare()).text());
+  assert.equal((result[1]?.word as { topicId: number }).topicId, 4);
+  assert.deepEqual(result.filter((event) => event.type === 'word_ready').map((event) => (event.word as { topicId: number }).topicId), [4, 2]);
+  assert.equal(result.at(-1)?.succeeded, 2);
+  assert.equal(result.at(-1)?.failed, 0);
+  assert.equal(result.at(-1)?.readyToStudy, true);
+  assert.deepEqual(f.state.detailCalls, [4, 2]);
+});
+
+test('first word failures retain the fixed batch and retry only the failed word', async (t) => {
+  for (const issue of ['missing', 'duplicate', 'invalid']) {
+    await t.test(issue, async (t) => {
       const f = await fixture(t);
-      f.state.modelMode = mode;
-      assert.equal(frames(await (await f.prepare()).text()).at(-1)?.failed, 4);
-      assert.equal(f.database.prepare('SELECT count(*) AS n FROM user_agent_word_learning WHERE last_ai_content IS NOT NULL').get()?.n, 0);
-      assert.equal(f.state.modelRequests.length, 1);
-      f.state.modelMode = 'success';
-      assert.equal(frames(await (await f.prepare()).text()).at(-1)?.complete, true);
-      assert.equal(f.state.detailCalls.length, 4);
+      const ids = issue === 'missing' ? f.state.partialIds : issue === 'duplicate' ? f.state.duplicateIds : f.state.invalidIds;
+      ids.add(4);
+      const result = frames(await (await f.prepare()).text());
+      assert.equal(result.at(-1)?.failed, 1);
+      assert.equal(result.at(-1)?.succeeded, 0);
+      assert.equal(result.at(-1)?.readyToStudy, false);
+      assert.equal(f.profiles.sessions.current(1, 77)?.status, 'preparing');
+      ids.clear();
+      assert.equal(frames(await (await f.prepare()).text()).at(-1)?.readyToStudy, true);
+      assert.deepEqual(f.state.detailCalls, [4]);
+      assert.deepEqual(f.state.modelRequests.map((input) => input.words.map((word) => word.topicId)), [[4], [4]]);
     });
   }
 });
 
-test('persists account plans, retains them on book switch, and validates all inputs', async (t) => {
-  const f = await fixture(t);
-  for (const body of [
-    { dailyNew: -1, dailyReview: 5 },
-    { dailyNew: 1.5, dailyReview: 5 },
-    { dailyNew: '2', dailyReview: 5 },
-    { dailyNew: 2, dailyReview: 5, userId: 2 },
-  ]) {
-    assert.equal((await f.request('/plan', body)).status, 400);
+test('detail failures validate word identity, never replace the word and retry in place', async (t) => {
+  for (const issue of ['failure', 'mismatch', 'missing_key']) {
+    await t.test(issue, async (t) => {
+      const f = await fixture(t);
+      const ids = issue === 'failure' ? f.state.failDetails : issue === 'mismatch' ? f.state.mismatchedDetails : f.state.missingKeys;
+      ids.add(4);
+      assert.equal(frames(await (await f.prepare()).text()).at(-1)?.failed, 1);
+      assert.equal(f.state.modelRequests.length, 0);
+      ids.clear();
+      assert.equal(frames(await (await f.prepare()).text()).at(-1)?.readyToStudy, true);
+      assert.deepEqual(f.state.modelRequests[0]?.words.map((word) => word.topicId), [4]);
+    });
   }
-
-  assert.equal((await f.request('/plan', { dailyNew: 12, dailyReview: 0 })).status, 200);
-  assert.equal((await (await f.request('')).json()).data.dailyNew, 12);
-  assert.equal((await f.request('/book', { bookId: 88 })).status, 200);
-  assert.equal(f.profiles.find(1)?.dailyNew, 12);
-  assert.equal(f.profiles.find(1)?.dailyReview, 0);
-  assert.equal((await f.prepare(undefined, { bookId: 77, bookRevision: 1 })).status, 409);
-  assert.equal((await f.prepare(undefined, { bookId: 88, bookRevision: 2, topicIds: [1] })).status, 400);
-  assert.equal((await f.prepare(undefined, undefined, 'user-b')).status, 409);
-  assert.equal(f.state.modelRequests.length, 0);
 });
 
-test('zero daily new and exhausted routes return empty completion without loading resources or AI', async (t) => {
+test('invalid JSON, truncation and model errors retain details without unchecked AI', async (t) => {
+  for (const mode of ['bad_json', 'length', 'error']) {
+    await t.test(mode, async (t) => {
+      const f = await fixture(t);
+      f.state.modelMode = mode;
+      assert.equal(frames(await (await f.prepare()).text()).at(-1)?.failed, 1);
+      assert.equal(f.database.prepare('SELECT count(*) AS n FROM user_agent_word_learning WHERE last_ai_content IS NOT NULL').get()?.n, 0);
+      f.state.modelMode = 'success';
+      assert.equal(frames(await (await f.prepare()).text()).at(-1)?.readyToStudy, true);
+      assert.deepEqual(f.state.detailCalls, [4]);
+    });
+  }
+});
+
+test('a failed next-word prefetch returns error and does not disturb current learning', async (t) => {
   const f = await fixture(t);
-  f.profiles.savePlan(1, 0, 5);
-  assert.deepEqual(frames(await (await f.prepare()).text()).at(-1), {
-    type: 'done',
-    sessionId: null,
-    topicIds: [],
-    succeeded: 0,
-    failed: 0,
-    complete: true,
-  });
-  f.profiles.savePlan(1, 100, 5);
-  assert.equal(frames(await (await f.prepare()).text()).at(-1)?.succeeded, 6);
-
-  f.database.prepare('UPDATE user_agent_word_learning SET learning_count = 1 WHERE user_id = 1 AND book_id = 77').run();
-  f.database.prepare("UPDATE user_agent_study_session SET status = 'completed'").run();
-  assert.deepEqual(frames(await (await f.prepare()).text()).at(-1)?.topicIds, []);
-  assert.equal(f.state.modelRequests.length, 1);
+  await (await f.prepare()).text();
+  const before = f.profiles.sessions.current(1, 77)!;
+  f.state.modelMode = 'error';
+  const failed = frames(await (await f.prepareWord(2)).text());
+  assert.equal(failed.at(-1)?.type, 'error');
+  assert.equal(failed.at(-1)?.code, 502);
+  assert.deepEqual(f.profiles.sessions.current(1, 77), before);
+  f.state.modelMode = 'success';
+  await (await f.prepareWord(2)).text();
+  assert.deepEqual(f.state.detailCalls, [4, 2]);
 });
 
-test('preparation is exclusive, freezes the batch across plan changes, and resumes after switching books', async (t) => {
+test('duplicate initial requests share one job and one cancellation keeps other subscribers alive', async (t) => {
+  const f = await fixture(t);
+  f.state.modelMode = 'hold';
+  const controller = new AbortController();
+  const started = once(f.events, 'model_started');
+  const first = await f.prepare(controller.signal);
+  await started;
+  const firstReading = first.text();
+  const second = await f.prepare();
+  const secondReading = second.text();
+  controller.abort();
+  await assert.rejects(firstReading);
+  assert.equal(f.state.modelRequests.length, 1);
+  f.events.emit('release_model');
+  assert.equal(frames(await secondReading).at(-1)?.readyToStudy, true);
+  assert.equal(f.profiles.sessions.current(1, 77)?.words.length, 1);
+});
+
+test('duplicate next-word requests share one job and do not prepare further words', async (t) => {
+  const f = await fixture(t);
+  await (await f.prepare()).text();
+  f.state.modelMode = 'hold';
+  const started = once(f.events, 'model_started');
+  const first = await f.prepareWord(2);
+  await started;
+  const firstReading = first.text();
+  const second = await f.prepareWord(2);
+  const secondReading = second.text();
+  assert.equal(f.state.modelRequests.length, 2);
+  const cached = frames(await (await f.prepareWord(4)).text());
+  assert.equal((cached.at(-1)?.word as { topicId: number }).topicId, 4);
+  assert.equal(f.state.modelRequests.length, 2);
+  f.events.emit('release_model');
+  assert.equal(frames(await firstReading).at(-1)?.type, 'done');
+  assert.equal(frames(await secondReading).at(-1)?.type, 'done');
+  assert.deepEqual(f.state.detailCalls, [4, 2]);
+});
+
+test('freezes batch changes, excludes route generation while preparing and resumes after a book switch', async (t) => {
   const f = await fixture(t);
   f.state.modelMode = 'hold';
   const started = once(f.events, 'model_started');
   const response = await f.prepare();
   await started;
-  const old = response.text();
-  assert.equal((await f.prepare()).status, 409);
+  const reading = response.text();
   assert.equal((await f.request('/learning-route', { bookId: 77, bookRevision: 1 })).status, 409);
   assert.equal((await f.request('/plan', { dailyNew: 2, dailyReview: 5 })).status, 200);
+  f.profiles.saveLearningRoute(1, 77, 1, '新顺序', [1, 2, 3, 4]);
   assert.deepEqual(f.profiles.sessions.active(1, 77)?.topicIds, [4, 2, 3, 1]);
+  const snapshot = f.profiles.find(1)!;
   await f.request('/book', { bookId: 88 });
-  assert.equal(frames(await old).at(-1)?.code, 409);
+  assert.equal(frames(await reading).at(-1)?.code, 409);
+  assert.throws(() => f.profiles.saveWordAi(1, snapshot, 4, content()), /已变化/);
   await f.request('/book', { bookId: 77 });
   f.state.modelMode = 'success';
-  assert.equal(frames(await (await f.prepare(undefined, { bookId: 77, bookRevision: 3 })).text()).at(-1)?.succeeded, 4);
-});
-
-test('book switching aborts old preparation and snapshot checks reject stale route or plan writes', async (t) => {
-  const f = await fixture(t);
-  const snapshot = f.profiles.find(1)!;
-  f.state.modelMode = 'hold';
-  const started = once(f.events, 'model_started');
-  const response = await f.prepare();
-  await started;
-  const text = response.text();
-  assert.equal((await f.request('/book', { bookId: 88 })).status, 200);
-  assert.equal(frames(await text).at(-1)?.code, 409);
-  assert.throws(() => f.profiles.saveWordAi(1, snapshot, 4, content()), /已变化/);
-  assert.equal(f.profiles.find(1)?.bookId, 88);
+  const restored = frames(await (await f.prepare(undefined, { bookId: 77, bookRevision: 3 })).text());
+  assert.deepEqual(restored[0]?.topicIds, [4, 2, 3, 1]);
+  assert.equal(restored.at(-1)?.succeeded, 1);
   assert.equal(f.database.prepare('SELECT count(*) AS n FROM user_agent_word_learning WHERE book_id = 88').get()?.n, 0);
 });
 
-test('timeout sends heartbeats and cancellation closes the model without saving AI', async (t) => {
+test('timeout sends heartbeats and the final subscriber cancellation stops the model without saving AI', async (t) => {
   const f = await fixture(t, 150);
   f.state.modelMode = 'hold';
   const response = await f.prepare();
@@ -428,13 +488,52 @@ test('timeout sends heartbeats and cancellation closes the model without saving 
   assert.equal(f.database.prepare('SELECT count(*) AS n FROM user_agent_word_learning WHERE last_ai_content IS NOT NULL').get()?.n, 0);
 });
 
-test('only confirmed authentication errors are returned as 401', async (t) => {
+test('validates plans, ownership, session identity, topic window and book versions', async (t) => {
   const f = await fixture(t);
-  for (const [code, status] of [
-    [401, 401],
-    [403, 403],
-    [500, 502],
+  for (const body of [
+    { dailyNew: -1, dailyReview: 5 }, { dailyNew: 1.5, dailyReview: 5 },
+    { dailyNew: '2', dailyReview: 5 }, { dailyNew: 2, dailyReview: 5, userId: 2 },
   ]) {
+    assert.equal((await f.request('/plan', body)).status, 400);
+  }
+
+  const session = f.profiles.sessions.start(1, f.profiles.find(1)!)!;
+  assert.equal((await f.prepareWord(2)).status, 409);
+  await (await f.prepare()).text();
+  assert.equal((await f.prepareWord(3)).status, 409);
+  assert.equal((await f.prepareWord(999)).status, 409);
+  assert.equal((await f.prepareWord(2, undefined, 0)).status, 409);
+  f.profiles.selectBook(2, 77, '另一个账号');
+  assert.equal((await f.request('/study-session/prepare-word', { sessionId: session.id, bookRevision: 1, topicId: 2 }, 'user-b')).status, 404);
+  assert.equal((await f.request('/study-session/prepare-word', { sessionId: randomUUID(), bookRevision: 1, topicId: 2 })).status, 404);
+  assert.equal((await f.request('/study-session/prepare-word', { sessionId: session.id, bookRevision: 1, topicId: 2, userId: 1 })).status, 400);
+  assert.equal((await f.prepare(undefined, { bookId: 77, bookRevision: 1, topicIds: [1] })).status, 400);
+  assert.equal((await f.prepare(undefined, undefined, 'user-b')).status, 409);
+  assert.equal((await f.request('/plan', { dailyNew: 12, dailyReview: 0 })).status, 200);
+  assert.equal((await f.request('/book', { bookId: 88 })).status, 200);
+  assert.equal(f.profiles.find(1)?.dailyNew, 12);
+  assert.equal(f.profiles.find(1)?.dailyReview, 0);
+});
+
+test('zero daily new and exhausted routes finish without loading resources', async (t) => {
+  const f = await fixture(t);
+  f.profiles.savePlan(1, 0, 5);
+  assert.deepEqual(frames(await (await f.prepare()).text()).at(-1), {
+    type: 'done', sessionId: null, topicIds: [], succeeded: 0, failed: 0, complete: true, readyToStudy: false,
+  });
+  f.profiles.savePlan(1, 100, 5);
+
+  for (const id of [1, 2, 3, 4, 5, 6]) {
+    f.seed(1, 77, id, 1);
+  }
+
+  assert.deepEqual(frames(await (await f.prepare()).text()).at(-1)?.topicIds, []);
+  assert.equal(f.state.modelRequests.length, 0);
+});
+
+test('only confirmed authentication errors become 401', async (t) => {
+  const f = await fixture(t);
+  for (const [code, status] of [[401, 401], [403, 403], [500, 502]]) {
     f.state.authCode = code!;
     assert.equal((await f.prepare()).status, status);
   }
@@ -442,75 +541,43 @@ test('only confirmed authentication errors are returned as 401', async (t) => {
   assert.equal(f.state.modelRequests.length, 0);
 });
 
-test('repairs invalid v2 caches before readiness and preserves valid AI when only details change', async (t) => {
+test('repairs invalid caches and retains valid AI when only supplementary details change', async (t) => {
   const f = await fixture(t);
-  f.state.partialIds.add(1);
+  f.state.partialIds.add(4);
   await (await f.prepare()).text();
-  f.database.prepare('UPDATE user_agent_word_learning SET last_ai_content = ? WHERE topic_id = 2').run('{invalid');
-  assert.equal(frames(await (await f.prepare()).text()).at(-1)?.failed, 1);
-  assert.deepEqual(
-    f.state.modelRequests.at(-1)?.words.map((word) => word.topicId),
-    [2, 1],
-  );
-  assert.equal(f.state.detailCalls.length, 4);
-  const details = f.profiles.findWord(1, 77, 3).details as Record<string, unknown>;
-  f.database
-    .prepare('UPDATE user_agent_word_learning SET word_details = ? WHERE topic_id = 3')
-    .run(JSON.stringify({ ...details, version: 1 }));
-  await (await f.prepare()).text();
-  assert.deepEqual(
-    f.state.modelRequests.at(-1)?.words.map((word) => word.topicId),
-    [1],
-  );
-  assert.equal(f.state.detailCalls.length, 5);
-  f.state.partialIds.clear();
-  assert.equal(frames(await (await f.prepare()).text()).at(-1)?.complete, true);
+  const details = f.profiles.findWord(1, 77, 4).details as Record<string, unknown>;
+  f.database.prepare('UPDATE user_agent_word_learning SET word_details = ?, last_ai_content = ? WHERE topic_id = 4')
+    .run(JSON.stringify({ ...details, version: 1 }), JSON.stringify({ version: 2, content: content() }));
+  const result = frames(await (await f.prepare()).text());
+  assert.equal(result.at(-1)?.readyToStudy, true);
+  assert.equal(f.state.detailCalls.length, 2);
+  assert.equal(f.state.modelRequests.length, 1);
 });
 
-test('per-word database failures preserve successful AI results and can be retried independently', async (t) => {
+test('database failures retain details and retry the same word independently', async (t) => {
   const f = await fixture(t);
   f.database.exec(`CREATE TRIGGER fail_one_ai BEFORE UPDATE OF last_ai_content ON user_agent_word_learning
-    WHEN NEW.topic_id = 2 AND NEW.last_ai_content IS NOT NULL BEGIN SELECT RAISE(FAIL, 'fixture failure'); END;`);
-  const result = frames(await (await f.prepare()).text());
-  assert.equal(result.at(-1)?.succeeded, 3);
-  assert.equal(result.at(-1)?.failed, 1);
+    WHEN NEW.topic_id = 4 AND NEW.last_ai_content IS NOT NULL BEGIN SELECT RAISE(FAIL, 'fixture failure'); END;`);
+  assert.equal(frames(await (await f.prepare()).text()).at(-1)?.failed, 1);
   f.database.exec('DROP TRIGGER fail_one_ai');
-  assert.equal(frames(await (await f.prepare()).text()).at(-1)?.complete, true);
-  assert.deepEqual(
-    f.state.modelRequests.at(-1)?.words.map((word) => word.topicId),
-    [2],
-  );
+  assert.equal(frames(await (await f.prepare()).text()).at(-1)?.readyToStudy, true);
+  assert.deepEqual(f.state.detailCalls, [4]);
 });
 
-test('same-book route and plan edits apply to the next batch', async (t) => {
-  const f = await fixture(t);
-  const snapshot = f.profiles.find(1)!;
-  const session = f.profiles.sessions.start(1, snapshot);
-  f.profiles.savePlan(1, 3, 5);
-  f.profiles.saveLearningRoute(1, 77, 1, '重新排序', [1, 2, 3, 4]);
-  assert.doesNotThrow(() => f.profiles.assertPreparationCurrent(1, snapshot));
-  assert.deepEqual(f.profiles.sessions.start(1, f.profiles.find(1)!)?.topicIds, session?.topicIds);
-});
-
-test('resolves roadmap options under the shared ceiling, retries only missing options and never learns distractors', async (t) => {
+test('option resources retry only missing distractors and never create learning records', async (t) => {
   const f = await fixture(t);
   f.state.roadmapOptions[4] = [91, 91, 4, 92];
   f.state.failDetails.add(92);
-  const first = frames(await (await f.prepare()).text());
-  assert.equal(first.at(-1)?.failed, 1);
-  assert.ok(f.state.maxDetails <= 3);
+  assert.equal(frames(await (await f.prepare()).text()).at(-1)?.failed, 1);
   assert.equal(f.state.detailCalls.filter((id) => id === 91).length, 1);
   f.state.failDetails.clear();
   f.state.absentOptions.add(92);
-  const result = frames(await (await f.prepare()).text());
-  assert.equal(result.at(-1)?.complete, true);
+  assert.equal(frames(await (await f.prepare()).text()).at(-1)?.readyToStudy, true);
+  assert.equal(f.state.maxDetails, 1);
   assert.equal(f.state.detailCalls.filter((id) => id === 91).length, 1);
   assert.equal(f.state.detailCalls.filter((id) => id === 4).length, 1);
   const details = f.profiles.findWord(1, 77, 4).details as { options: { topicId: number }[]; unavailableOptionIds: number[] };
-  assert.deepEqual(
-    details.options.map((item) => item.topicId),
-    [91],
-  );
+  assert.deepEqual(details.options.map((item) => item.topicId), [91]);
   assert.deepEqual(details.unavailableOptionIds, [92]);
   assert.equal(f.database.prepare('SELECT count(*) AS n FROM user_agent_word_learning WHERE topic_id >= 91').get()?.n, 0);
 });

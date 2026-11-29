@@ -475,3 +475,24 @@ test('old databases gain route columns and retain other profile data', () => {
     rmSync(directory, { recursive: true, force: true });
   }
 });
+
+
+test('rejected preparation during route generation never freezes a batch from the old route', async (t) => {
+  const f = await fixture(t);
+  f.profiles.saveLearningRoute(1, 77, 1, '旧路线', f.keys.map((key) => key.topic_id));
+  f.state.mode = 'hold';
+  const controller = new AbortController();
+  const started = once(f.signal, 'model_started');
+  const response = await f.generate(1, controller);
+  await started;
+  const preparation = await fetch(new URL('api/learning-agent/profile/prepare-words', f.agentUrl), {
+    method: 'POST',
+    headers: { access_token: 'user-a', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ bookId: 77, bookRevision: 1 }),
+  });
+  assert.equal(preparation.status, 409);
+  assert.equal(f.profiles.sessions.active(1, 77), null);
+  const reading = response.text();
+  controller.abort();
+  await assert.rejects(reading);
+});

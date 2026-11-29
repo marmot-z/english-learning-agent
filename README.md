@@ -25,31 +25,35 @@ BAICIZHAN_HELPER_API_BASE_URL=http://127.0.0.1:18033 npm run dev
 - `LEARNING_AGENT_DB_PATH` 指定 Agent 的 SQLite 文件，默认 `.data/learning-agent-web.sqlite`。相对路径以项目根目录为基准，服务启动时创建 `user_agent_profile` 表。
 - 对外的 `GET /agent/profile` 读取当前账号的档案，无记录时 `data` 为 `null`。`PUT /agent/profile/book` 接收 `{ "bookId": 123 }` 并返回更新后的档案。换书保存新书的目录简介，清空学习路线和单词排序。
 - 选书成功后，Web 自动打开路线弹窗并调用 `POST /agent/profile/learning-route`，提交 `{ "bookId": 123, "bookRevision": 1 }`。服务端通过 `roadmap → wordListWordMetaV2` 获取全书词表，元信息每批 200 条串行加载，上一批完成后再请求下一批，缺失拼写补查一次。
-- 全量简介和 `{ topicId, word, meanCn }` 数组通过一次模型请求生成 `{ rationale, topicIds }`。完整校验成功后，一次更新 `learning_route` 和 `word_order`；档案响应包含 `learningRoute`、`wordOrder` 和 `bookRevision`。启动时自动补齐旧表缺失的路线字段。
+- 全量简介和 `{ topicId, word, meanCn }` 数组通过一次模型请求生成 `{ rationale, topicIds }`。学习路线概要 rationale 限制在 100 字以内（含标点、英文字母）；超长结果截短后保存，页面对已有长概要同样限制展示长度，省略号计入 100 字。完整校验成功后，一次更新 `learning_route` 和 `word_order`；档案响应包含 `learningRoute`、`wordOrder` 和 `bookRevision`。启动时自动补齐旧表缺失的路线字段。
 - SSE 事件包含 `progress`、`rationale_delta`、`done`、`error`，每 10 秒发送心跳。`done.profile` 是已保存的完整档案。换书版本冲突返回 409，避免旧任务覆盖新书。
 - 关闭弹窗、离开页面或切换账号会中止未完成规划；新选择的词书仍保留。失败可重试，无路线的档案提供手动生成入口，刷新页面不会自动消耗模型请求。
 
 ## 准备学习单词
 
-“开始学习”创建或恢复本词书的固定学习批次，全部准备好后进入独立学习页。每次完成基础信息、搭配、拼写、翻译批改和例句听写，再学习下一个词。
+“开始学习”创建或恢复本词书的固定学习批次，只准备当前第一个未完成单词的完整资源即可进入学习页。学习当前词时，Web 预加载紧邻下一词的资料和 AI 内容；切换时若资源未就绪则显示 loading，失败可原地重试。每次完成基础信息、搭配、拼写、翻译批改和例句听写，再学习下一个词。
 
 - `GET /agent/profile` 增加 `dailyNew`、`dailyReview`。`PUT /agent/profile/plan` 接收 `{ "dailyNew": 10, "dailyReview": 5 }`，返回完整档案；两项须为非负安全整数，按账号保存，切换词书时沿用。复习数量暂不参与选词。
 - `POST /agent/profile/prepare-words` 接收 `{ "bookId": 123, "bookRevision": 1 }`，从服务端的 `word_order` 按顺序取前 `dailyNew` 个未学词，只排除当前账号、当前词书中 `learning_count > 0` 的记录。不按日期锁定任务；剩余不足时返回实际数量，耗尽时返回空列表。
-- Agent 只加载 roadmap 和选中词的详情，目标词与干扰选项详情共享最多三个并发请求。roadmap 的 options topicId 会解析为拼写和中文释义，干扰词不创建学习记录；明确缺失的资源允许跳过对应环节，请求异常须重试。`/word/{topicId}` 的 `bookId` 使用 roadmap 条目的 `word_level_id`，同时传入 `tagId` 和 `channel=STUDY`。缺少音标、读音或例句允许预览，缺少有效拼写或 topic 不匹配则该词失败，不使用后续词替换。
+- Agent 每次只加载 roadmap 和一个目标词的详情、听力选项，不继续准备后续词。roadmap 的 options topicId 会解析为拼写和中文释义，干扰词不创建学习记录；明确缺失的资源允许跳过对应环节，请求异常须重试。`/word/{topicId}` 的 `bookId` 使用 roadmap 条目的 `word_level_id`，同时传入 `tagId` 和 `channel=STUDY`。缺少音标、读音或例句允许预览，缺少有效拼写或 topic 不匹配则该词失败，不使用后续词替换。
 - 新表 `user_agent_word_learning` 以 `(user_id, book_id, topic_id)` 为主键，保存拼写、学习次数、错误次数、资料缓存 `word_details`、AI JSON `last_ai_content`、创建时间及更新时间。取得有效拼写后先保存资料和零次记录；补充内容保留原有次数和创建时间。资料和 AI 缓存均为 v2，带来源 TopicKey；旧缓存按需升级。媒体或选项补齐不会使输入词义未变的合格 AI 缓存失效。
-- 对资料有效且 AI 缺失的词整批调用一次模型，使用下文相同的模型配置；不自动重发。每词生成 1～3 个常用含义、1～3 个含用法介绍和双语用例的搭配（通常 1～2 个），每个搭配通过唯一 collocationId 对应一道不同于教学例句的翻译题，附参考英文和句式提示。完整 JSON 返回后逐词校验；某词缺失、重复或字段无效不影响其他有效词保存，额外词不保存。截断或无法解析时不保存任何未校验 AI 内容。
-- 重复准备复用有效资料和 AI；失败重试只补齐缺失内容。关闭弹窗取消未完成请求，已经保存的记录保留；刷新后可再次点击恢复。准备和路线生成按账号互斥，换书中止旧准备并保留该词书批次；每日数量和路线修改从下一批生效。写入前核对当前账号、词书版本和会话版本。
+- 对当前目标词资料有效且 AI 缺失时单独调用一次模型，使用下文相同的模型配置；不自动重发。每词生成 1～3 个常用含义、1～3 个含用法介绍和双语用例的搭配（通常 1～2 个），每个搭配通过唯一 collocationId 对应一道不同于教学例句的翻译题，附参考英文和句式提示。完整 JSON 返回后校验目标词；缺失、重复或字段无效时该词失败，额外词不保存。截断或无法解析时不保存任何未校验 AI 内容。
+- 重复准备复用有效资料和 AI；失败重试只补齐该词缺失内容。同一账号、词书版本、会话和目标词共享一个准备请求，最后一个订阅者退出时才取消；已保存记录保留。准备和路线生成按账号互斥，换书中止旧准备并保留该词书批次；每日数量和路线修改从下一批生效。资源写入事务合并最新会话，不覆盖答题、草稿或批改状态，预加载下一词不增加学习 revision。
 
-准备接口返回 `text/event-stream`，每 10 秒发送心跳，整次准备超时 10 分钟。Web 路径 `/agent/profile/*` 对应服务端 `/api/learning-agent/profile/*`。
+- `POST /agent/profile/study-session/prepare-word` 接收 `{ "sessionId": "UUID", "bookRevision": 1, "topicId": 123 }`，服务端仅允许准备当前词或紧邻下一词，且当前词必须先就绪才能预取下一词。成功发送 `word_ready` 后以 `{ type: "done", sessionId, word }` 结束；失败发送 `error`，保留当前学习进度。
+
+准备接口返回 `text/event-stream`，每 10 秒发送心跳，每个目标词准备超时 10 分钟。Web 路径 `/agent/profile/*` 对应服务端 `/api/learning-agent/profile/*`。
 
 | SSE 事件 | 数据 |
 | --- | --- |
 | `selected` | `{ type, topicIds }`，固定本次选中的顺序 |
 | `progress` | `{ type, stage, completed, total }`，stage 为 `loading_details`、`generating`、`saving` |
 | `word_ready` | `{ type, word: { topicId, details, aiContent } }`，仅在校验及保存成功后发送 |
-| `word_error` | `{ type, topicId, message }`，可继续处理其他词 |
-| `done` | `{ type, sessionId, topicIds, succeeded, failed, complete }`，部分失败时 `complete=false`，空列表为完成且 sessionId=null |
+| `word_error` | `{ type, topicId, message }`，初始化当前词失败，可重试该词 |
+| `done` | `{ type, sessionId, topicIds, succeeded, failed, complete, readyToStudy }`，仅初始接口；succeeded 为已准备前缀长度，failed 仅计本次尝试失败词数，complete 表示整批资源齐，readyToStudy 表示当前词可学习。空列表 complete=true、readyToStudy=false、sessionId=null |
 | `error` | `{ type, code, message }`，任务终止；冲突为 409，超时为 504 |
+
+初始化先发送完整已准备前缀的 `word_ready`，再按需准备当前词。学习会话 `words` 可是 `topicIds` 的连续前缀；当前资源缺失时 status=preparing，仅 currentIndex 到达 topicIds 末尾才完成批次，刷新会恢复已保存进度。旧的完整资源会话继续兼容。
 
 SSE 建立前的错误使用普通 HTTP JSON。中途断连且未收到 `done` 不算完成。普通业务或服务错误保留登录态，仅确认的 401 要求重新登录。
 
@@ -83,7 +87,7 @@ Nginx 使用 Proxy 仓库的 `deploy/nginx.conf`，将同域 `/agent/*` 映射�
 
 生产 Nginx 的 `/agent/` 代理需要关闭缓冲并允许长连接；参考 Proxy 仓库的 `deploy/nginx.conf`。服务端同时返回 `X-Accel-Buffering: no`。自动测试使用本地模拟模型验证 4,000 词一次完整输出；真实模型验收需要配置上述三个模型连接变量。
 
-更新时先备份持久 SQLite，再部署 Agent，最后部署 Web，使每日计划字段和准备接口先就绪。数据库补列、新建学习记录表在 Agent 启动时执行，请保留原有 SQLite 文件。学习内容较多而导致模型输出截断时，调整输出预算或每日新学数量后手动重试。
+更新时先备份持久 SQLite，再部署 Agent，最后部署 Web，使每日计划字段和准备接口先就绪。数据库补列、新建学习记录表在 Agent 启动时执行，请保留原有 SQLite 文件。单词学习内容被模型截断时，调整输出预算后重试该词。Agent 和 Web 须同时更新以支持 readyToStudy 和逐词准备接口。
 
 ## 新词学习与进度恢复
 

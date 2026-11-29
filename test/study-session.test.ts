@@ -68,7 +68,7 @@ function word(topicId = 11): PreparedWord {
   };
 }
 
-function fixture(t: TestContext, words = [word()]) {
+function fixture(t: TestContext, words = [word()], preparedCount = words.length) {
   const directory = mkdtempSync(join(tmpdir(), 'agent-study-'));
   const filename = join(directory, 'study.sqlite');
   let profiles = openProfileRepository(filename);
@@ -89,7 +89,7 @@ function fixture(t: TestContext, words = [word()]) {
     profiles.saveWordAi(1, snapshot, item.topicId, item.aiContent);
   }
 
-  let session = profiles.sessions.ready(1, snapshot, preparing.id, words);
+  let session = profiles.sessions.ready(1, snapshot, preparing.id, words.slice(0, preparedCount));
   const command = (extra: object) => ({
     sessionId: session.id,
     actionId: randomUUID(),
@@ -475,4 +475,55 @@ test('hinted spelling requires a new independent answer and wrong answers reset 
   assert.equal(f.database.prepare('SELECT error_count FROM user_agent_word_learning').get()?.error_count, 1);
   f.act({ type: 'spell', answer: 'annuity' });
   assert.equal(f.session.stage, 'translation');
+});
+
+
+test('next-word resources merge without invalidating an in-flight translation grade', (t) => {
+  const f = fixture(t, [word(), word(12)], 1);
+  f.toTranslation();
+  const command = f.command({ answers: { u1: 'She gets a pension.', u2: 'She receives two annuities.' } }) as GradeCommand;
+  const begin = f.profiles.sessions.beginGrade(1, command);
+  const merged = f.profiles.sessions.savePreparedWord(1, f.profiles.find(1)!, f.session.id, word(12));
+  assert.equal(merged.revision, begin.session.revision);
+  assert.equal(merged.grading, true);
+  assert.deepEqual(merged.translations, command.answers);
+  const finished = f.profiles.sessions.finishGrade(1, command, begin.session.revision, {
+    results: [1, 2].map((index) => ({ collocationId: `u${index}`, grade: 'perfect', feedback: '正确', suggestedEn: 'A correct sentence.' })),
+  });
+  assert.equal(finished.stage, 'feedback');
+  assert.deepEqual(finished.words.map((item) => item.topicId), [11, 12]);
+});
+
+test('next-word resources preserve saved drafts, masks, hints and the current action revision', (t) => {
+  const f = fixture(t, [word(), word(12)], 1);
+  f.act({ type: 'next' });
+  f.act({ type: 'next' });
+  f.act({ type: 'next' });
+  f.act({ type: 'hint' });
+  f.act({ type: 'save_draft', spelling: 'my draft', translations: {} });
+  const before = f.session;
+  const merged = f.profiles.sessions.savePreparedWord(1, f.profiles.find(1)!, before.id, word(12));
+  assert.deepEqual({ ...merged, words: [] }, { ...before, words: [] });
+  f.act({ type: 'spell', answer: 'annuity' });
+  assert.equal(f.session.stage, 'spelling');
+  assert.equal(f.session.words.length, 2);
+});
+
+test('replaying a waiting transition remains valid after the current resources arrive', (t) => {
+  const f = fixture(t, [word(), word(12)], 1);
+  f.toTranslation();
+  f.grade();
+  f.act({ type: 'next' });
+  const command = f.command({ type: 'listen', topicId: 11 }) as StudyAction;
+  const waiting = f.profiles.sessions.action(1, command);
+  assert.equal(waiting.status, 'preparing');
+  assert.equal(waiting.currentIndex, 1);
+  const resumed = f.profiles.sessions.savePreparedWord(1, f.profiles.find(1)!, waiting.id, word(12));
+  assert.equal(resumed.status, 'learning');
+  assert.equal(resumed.revision, waiting.revision + 1);
+  const replay = f.profiles.sessions.action(1, command);
+  assert.equal(replay.status, 'preparing');
+  assert.equal(replay.words.length, replay.currentIndex);
+  assert.equal(f.profiles.sessions.current(1, 77)?.status, 'learning');
+  assert.equal(f.profiles.learnedCount(1, 77), 1);
 });

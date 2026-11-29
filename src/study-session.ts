@@ -144,8 +144,9 @@ export function initializeWord(session: StudySession): void {
   session.grading = false;
   session.lastAnswer = null;
   session.listening = word ? createListening(word) : null;
-  session.stage = word ? 'basic' : 'completed';
-  session.status = word ? 'learning' : 'completed';
+  const completed = session.currentIndex >= session.topicIds.length;
+  session.stage = completed ? 'completed' : 'basic';
+  session.status = completed ? 'completed' : word ? 'learning' : 'preparing';
 }
 
 export function currentWord(session: StudySession): PreparedWord {

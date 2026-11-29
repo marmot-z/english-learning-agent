@@ -8,9 +8,9 @@ import { RequestError } from './request-error.js';
 import { createRoutePlanner } from './route-planner.js';
 import { validateRoute } from './route-output.js';
 import type { RoutePlanner, RouteUpdate } from './route-types.js';
-import type { PreparationResult, PreparationUpdate, WordGenerator } from './word-content.js';
+import type { PreparationResult, PreparationUpdate, PreparedWord, WordGenerator } from './word-content.js';
 import { createWordGenerator } from './word-generator.js';
-import { prepareWords } from './word-preparation.js';
+import { prepareWord, prepareWords } from './word-preparation.js';
 import { actionSchema, gradeCommandSchema, currentWord } from './study-session.js';
 import type { GradeCommand } from './study-session.js';
 import { createTranslationGrader } from './translation-grader.js';
@@ -21,6 +21,11 @@ const selectBookBody = z.strictObject({ bookId: z.number().int().positive() });
 const routeBody = z.strictObject({
   bookId: z.number().int().positive(),
   bookRevision: z.number().int().nonnegative(),
+});
+const prepareWordBody = z.strictObject({
+  sessionId: z.string().uuid(),
+  bookRevision: z.number().int().nonnegative(),
+  topicId: z.number().int().positive(),
 });
 const planBody = z.strictObject({ dailyNew: z.number().int().nonnegative(), dailyReview: z.number().int().nonnegative() });
 
@@ -79,7 +84,12 @@ export function createAgentServer(
   const helper = createHelperClient(helperBaseUrl);
   const planner = options.routePlanner ?? createRoutePlanner();
   const activeRoutes = new Map<number, { revision: number; controller: AbortController }>();
-  const activePreparations = new Map<number, AbortController>();
+  const activePreparations = new Map<number, {
+    key: string;
+    controller: AbortController;
+    observers: Set<(event: PreparationUpdate) => void>;
+    promise: Promise<PreparedWord>;
+  }>();
   const generateWords = options.wordGenerator ?? createWordGenerator();
   const gradeTranslation = options.translationGrader ?? createTranslationGrader();
   const activeGrades = new Map<number, AbortController>();
@@ -93,23 +103,129 @@ export function createAgentServer(
     };
   }
 
-  async function streamPreparation(response: ServerResponse, token: string, userId: number, input: z.infer<typeof routeBody>) {
+  function assertPreparationAvailable(userId: number, key?: string): void {
+    const preparation = activePreparations.get(userId);
+
+    if (
+      (activeRoutes.get(userId) && !activeRoutes.get(userId)?.controller.signal.aborted) ||
+      (preparation && !preparation.controller.signal.aborted && preparation.key !== key)
+    ) {
+      throw new RequestError(409, '学习路线或其他单词正在准备中，请稍后重试');
+    }
+  }
+
+  async function sharedWordPreparation(
+    response: ServerResponse,
+    token: string,
+    userId: number,
+    profile: Profile,
+    sessionId: string,
+    topicId: number,
+    onUpdate: (event: PreparationUpdate) => void,
+  ): Promise<PreparedWord> {
+    const session = profiles.sessions.preparationTarget(userId, profile.bookRevision, sessionId, topicId);
+    const existing = session.words.find((word) => word.topicId === topicId);
+
+    if (existing) {
+      onUpdate({ type: 'word_ready', word: existing });
+
+      return existing;
+    }
+
+    const key = `${sessionId}:${profile.bookRevision}:${topicId}`;
+    assertPreparationAvailable(userId, key);
+    let job = activePreparations.get(userId);
+
+    if (!job || job.controller.signal.aborted) {
+      const controller = new AbortController();
+      const observers = new Set<(event: PreparationUpdate) => void>();
+      const timeout = setTimeout(
+        () => controller.abort(new RequestError(504, '准备学习单词超时，请重试')),
+        options.preparationTimeoutMs ?? 600_000,
+      );
+      // Defer execution until the first observer is registered; all subscribers share one model request.
+      const promise = Promise.resolve().then(() => prepareWord({
+        userId,
+        token,
+        snapshot: profile,
+        profiles,
+        helper,
+        generate: generateWords,
+        signal: controller.signal,
+        sessionId,
+        topicId,
+        onUpdate: (event) => {
+          for (const observer of observers) {
+            observer(event);
+          }
+        },
+      })).catch((error: unknown) => {
+        throw controller.signal.aborted ? controller.signal.reason : error;
+      }).finally(() => {
+        clearTimeout(timeout);
+
+        if (activePreparations.get(userId)?.controller === controller) {
+          activePreparations.delete(userId);
+        }
+      });
+      job = { key, controller, observers, promise };
+      activePreparations.set(userId, job);
+    }
+
+    const subscription = job;
+    subscription.observers.add(onUpdate);
+    const release = () => {
+      subscription.observers.delete(onUpdate);
+
+      if (!subscription.observers.size) {
+        subscription.controller.abort();
+      }
+    };
+    response.once('close', release);
+
+    if (response.destroyed) {
+      release();
+    }
+
+    try {
+      return await subscription.promise;
+    } finally {
+      response.removeListener('close', release);
+      release();
+    }
+  }
+
+  async function streamPreparation(
+    response: ServerResponse,
+    token: string,
+    userId: number,
+    input: z.infer<typeof routeBody> | z.infer<typeof prepareWordBody>,
+  ) {
     const profile = profiles.find(userId);
+    const isSingle = 'sessionId' in input;
 
     if (
       !profile ||
-      profile.bookId !== input.bookId ||
       profile.bookRevision !== input.bookRevision ||
-      (!profile.wordOrder?.length && !profiles.sessions.active(userId, input.bookId))
+      (!isSingle && (profile.bookId !== input.bookId || (!profile.wordOrder?.length && !profiles.sessions.active(userId, input.bookId))))
     ) {
       throw new RequestError(409, '词书已变化或学习路线尚未生成，请重新加载');
     }
 
-    if (
-      (activeRoutes.get(userId) && !activeRoutes.get(userId)?.controller.signal.aborted) ||
-      (activePreparations.get(userId) && !activePreparations.get(userId)?.signal.aborted)
-    ) {
-      throw new RequestError(409, '学习路线或单词正在准备中，请勿重复提交');
+    if (activeRoutes.get(userId) && !activeRoutes.get(userId)?.controller.signal.aborted) {
+      throw new RequestError(409, '学习路线正在准备中，请稍后重试');
+    }
+
+    const session = isSingle ? profiles.sessions.preparationTarget(userId, input.bookRevision, input.sessionId, input.topicId)
+      : profiles.sessions.start(userId, profile);
+    const topicId = isSingle ? input.topicId : session?.topicIds[session.currentIndex];
+
+    if (isSingle && session?.bookId !== profile.bookId) {
+      throw new RequestError(409, '词书已变化，请重新加载');
+    }
+
+    if (session && topicId !== undefined && !session.words.some((word) => word.topicId === topicId)) {
+      assertPreparationAvailable(userId, `${session.id}:${profile.bookRevision}:${topicId}`);
     }
 
     if (response.destroyed) {
@@ -117,20 +233,18 @@ export function createAgentServer(
     }
 
     const controller = new AbortController();
-    activePreparations.set(userId, controller);
     const onClose = () => controller.abort();
     response.once('close', onClose);
-    const timeout = setTimeout(
-      () => controller.abort(new RequestError(504, '准备学习单词超时，请重试')),
-      options.preparationTimeoutMs ?? 600_000,
-    );
     response.writeHead(200, {
       'Content-Type': 'text/event-stream; charset=utf-8',
       'Cache-Control': 'no-cache, no-transform',
       'X-Accel-Buffering': 'no',
     });
     response.flushHeaders();
-    const send = (event: PreparationUpdate | ({ type: 'done' } & PreparationResult) | { type: 'error'; code: number; message: string }) => {
+    const send = (
+      event: PreparationUpdate | ({ type: 'done' } & PreparationResult) |
+        { type: 'done'; sessionId: string; word: PreparedWord } | { type: 'error'; code: number; message: string },
+    ) => {
       if (!response.destroyed) {
         response.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
       }
@@ -142,31 +256,31 @@ export function createAgentServer(
     }, options.heartbeatMs ?? 10_000);
 
     try {
-      const result = await prepareWords({
-        userId,
-        token,
-        snapshot: profile,
-        profiles,
-        helper,
-        generate: generateWords,
-        signal: controller.signal,
-        onUpdate: send,
-      });
-      send({ type: 'done', ...result });
+      if (isSingle) {
+        const word = await sharedWordPreparation(response, token, userId, profile, input.sessionId, input.topicId, send);
+        send({ type: 'done', sessionId: input.sessionId, word });
+      } else {
+        const result = await prepareWords({
+          userId,
+          token,
+          snapshot: profile,
+          profiles,
+          helper,
+          generate: generateWords,
+          signal: controller.signal,
+          onUpdate: send,
+          prepareTarget: (sessionId, targetId) => sharedWordPreparation(response, token, userId, profile, sessionId, targetId, send),
+        });
+        send({ type: 'done', ...result });
+      }
     } catch (error) {
       const reason = controller.signal.aborted ? controller.signal.reason : error;
       const failure = reason instanceof RequestError ? reason : new RequestError(500, '准备学习单词失败，请重试');
       send({ type: 'error', code: failure.status, message: failure.message });
     } finally {
-      clearTimeout(timeout);
       clearInterval(heartbeat);
       response.removeListener('close', onClose);
       controller.abort();
-
-      if (activePreparations.get(userId) === controller) {
-        activePreparations.delete(userId);
-      }
-
       response.end();
     }
   }
@@ -182,7 +296,7 @@ export function createAgentServer(
 
     if (
       (previous && !previous.controller.signal.aborted) ||
-      (activePreparations.get(userId) && !activePreparations.get(userId)?.signal.aborted)
+      (activePreparations.get(userId) && !activePreparations.get(userId)?.controller.signal.aborted)
     ) {
       throw new RequestError(409, '学习路线或单词正在准备中，请勿重复提交');
     }
@@ -369,11 +483,12 @@ export function createAgentServer(
     const isRoute = request.method === 'POST' && path === `${profilePath}/learning-route`;
     const isPlan = request.method === 'PUT' && path === `${profilePath}/plan`;
     const isPrepare = request.method === 'POST' && path === `${profilePath}/prepare-words`;
+    const isPrepareWord = request.method === 'POST' && path === `${profilePath}/study-session/prepare-word`;
     const isSession = request.method === 'GET' && path === `${profilePath}/study-session`;
     const isAction = request.method === 'POST' && path === `${profilePath}/study-session/actions`;
     const isGrade = request.method === 'POST' && path === `${profilePath}/study-session/grade-translation`;
 
-    if (!isRead && !isWrite && !isRoute && !isPlan && !isPrepare && !isSession && !isAction && !isGrade) {
+    if (!isRead && !isWrite && !isRoute && !isPlan && !isPrepare && !isPrepareWord && !isSession && !isAction && !isGrade) {
       response.writeHead(404).end();
 
       return;
@@ -387,18 +502,28 @@ export function createAgentServer(
       }
 
       const body =
-        isWrite || isRoute || isPlan || isPrepare || isAction || isGrade
+        isWrite || isRoute || isPlan || isPrepare || isPrepareWord || isAction || isGrade
           ? await readBody(request, isAction || isGrade ? 32768 : 4096)
           : null;
       const selection = isWrite ? selectBookBody.safeParse(body) : null;
       const route = isRoute || isPrepare ? routeBody.safeParse(body) : null;
       const plan = isPlan ? planBody.safeParse(body) : null;
+      const wordPreparation = isPrepareWord ? prepareWordBody.safeParse(body) : null;
 
-      if ((selection && !selection.success) || (route && !route.success) || (plan && !plan.success)) {
+      if (
+        (selection && !selection.success) || (route && !route.success) || (plan && !plan.success) ||
+        (wordPreparation && !wordPreparation.success)
+      ) {
         throw new RequestError(400, '词书、选书版本或每日计划格式无效');
       }
 
       const userId = await helper.getUserId(token);
+
+      if (wordPreparation?.success) {
+        await streamPreparation(response, token, userId, wordPreparation.data);
+
+        return;
+      }
 
       if (isSession) {
         const profile = profiles.find(userId);
@@ -489,7 +614,7 @@ export function createAgentServer(
       }
 
       if (previousProfile?.bookRevision !== profile.bookRevision) {
-        activePreparations.get(userId)?.abort(new RequestError(409, '词书选择已更新，请重新加载'));
+        activePreparations.get(userId)?.controller.abort(new RequestError(409, '词书选择已更新，请重新加载'));
         activeGrades.get(userId)?.abort(new RequestError(409, '词书选择已更新，请重新加载'));
       }
 
