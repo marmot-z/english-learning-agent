@@ -117,6 +117,10 @@ test('selects, reloads and switches books with account isolation and an atomic r
       learningRoute: null,
       wordOrder: null,
       bookRevision: 1,
+      dailyNew: 10,
+      dailyReview: 5,
+      learnedCount: 0,
+      studySession: null,
       book: {
         id: 101,
         name: '入门词汇',
@@ -159,6 +163,10 @@ test('selects, reloads and switches books with account isolation and an atomic r
       learningRoute: null,
       wordOrder: null,
       bookRevision: 2,
+      dailyNew: 10,
+      dailyReview: 5,
+      learnedCount: 0,
+      studySession: null,
       book: {
         id: 102,
         name: '进阶词汇',
@@ -208,6 +216,10 @@ test('preserves the recorded book when the catalog no longer lists it', async (t
       learningRoute: null,
       wordOrder: null,
       bookRevision: 1,
+      dailyNew: 10,
+      dailyReview: 5,
+      learnedCount: 0,
+      studySession: null,
       book: null,
     },
   });

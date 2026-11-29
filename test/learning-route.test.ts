@@ -465,6 +465,8 @@ test('old databases gain route columns and retain other profile data', () => {
       learningRoute: null,
       wordOrder: null,
       bookRevision: 1,
+      dailyNew: 10,
+      dailyReview: 5,
     });
     profiles.saveLearningRoute(1, 77, 1, '基础优先', [3, 2, 1]);
     assert.deepEqual(profiles.find(1)?.wordOrder, [3, 2, 1]);

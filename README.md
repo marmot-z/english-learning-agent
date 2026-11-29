@@ -29,6 +29,30 @@ BAICIZHAN_HELPER_API_BASE_URL=http://127.0.0.1:18033 npm run dev
 - SSE 事件包含 `progress`、`rationale_delta`、`done`、`error`，每 10 秒发送心跳。`done.profile` 是已保存的完整档案。换书版本冲突返回 409，避免旧任务覆盖新书。
 - 关闭弹窗、离开页面或切换账号会中止未完成规划；新选择的词书仍保留。失败可重试，无路线的档案提供手动生成入口，刷新页面不会自动消耗模型请求。
 
+## 准备学习单词
+
+“开始学习”创建或恢复本词书的固定学习批次，全部准备好后进入独立学习页。每次完成基础信息、搭配、拼写、翻译批改和例句听写，再学习下一个词。
+
+- `GET /agent/profile` 增加 `dailyNew`、`dailyReview`。`PUT /agent/profile/plan` 接收 `{ "dailyNew": 10, "dailyReview": 5 }`，返回完整档案；两项须为非负安全整数，按账号保存，切换词书时沿用。复习数量暂不参与选词。
+- `POST /agent/profile/prepare-words` 接收 `{ "bookId": 123, "bookRevision": 1 }`，从服务端的 `word_order` 按顺序取前 `dailyNew` 个未学词，只排除当前账号、当前词书中 `learning_count > 0` 的记录。不按日期锁定任务；剩余不足时返回实际数量，耗尽时返回空列表。
+- Agent 只加载 roadmap 和选中词的详情，目标词与干扰选项详情共享最多三个并发请求。roadmap 的 options topicId 会解析为拼写和中文释义，干扰词不创建学习记录；明确缺失的资源允许跳过对应环节，请求异常须重试。`/word/{topicId}` 的 `bookId` 使用 roadmap 条目的 `word_level_id`，同时传入 `tagId` 和 `channel=STUDY`。缺少音标、读音或例句允许预览，缺少有效拼写或 topic 不匹配则该词失败，不使用后续词替换。
+- 新表 `user_agent_word_learning` 以 `(user_id, book_id, topic_id)` 为主键，保存拼写、学习次数、错误次数、资料缓存 `word_details`、AI JSON `last_ai_content`、创建时间及更新时间。取得有效拼写后先保存资料和零次记录；补充内容保留原有次数和创建时间。资料和 AI 缓存均为 v2，带来源 TopicKey；旧缓存按需升级。媒体或选项补齐不会使输入词义未变的合格 AI 缓存失效。
+- 对资料有效且 AI 缺失的词整批调用一次模型，使用下文相同的模型配置；不自动重发。每词生成 1～3 个常用含义、1～3 个含用法介绍和双语用例的搭配（通常 1～2 个），每个搭配通过唯一 collocationId 对应一道不同于教学例句的翻译题，附参考英文和句式提示。完整 JSON 返回后逐词校验；某词缺失、重复或字段无效不影响其他有效词保存，额外词不保存。截断或无法解析时不保存任何未校验 AI 内容。
+- 重复准备复用有效资料和 AI；失败重试只补齐缺失内容。关闭弹窗取消未完成请求，已经保存的记录保留；刷新后可再次点击恢复。准备和路线生成按账号互斥，换书中止旧准备并保留该词书批次；每日数量和路线修改从下一批生效。写入前核对当前账号、词书版本和会话版本。
+
+准备接口返回 `text/event-stream`，每 10 秒发送心跳，整次准备超时 10 分钟。Web 路径 `/agent/profile/*` 对应服务端 `/api/learning-agent/profile/*`。
+
+| SSE 事件 | 数据 |
+| --- | --- |
+| `selected` | `{ type, topicIds }`，固定本次选中的顺序 |
+| `progress` | `{ type, stage, completed, total }`，stage 为 `loading_details`、`generating`、`saving` |
+| `word_ready` | `{ type, word: { topicId, details, aiContent } }`，仅在校验及保存成功后发送 |
+| `word_error` | `{ type, topicId, message }`，可继续处理其他词 |
+| `done` | `{ type, sessionId, topicIds, succeeded, failed, complete }`，部分失败时 `complete=false`，空列表为完成且 sessionId=null |
+| `error` | `{ type, code, message }`，任务终止；冲突为 409，超时为 504 |
+
+SSE 建立前的错误使用普通 HTTP JSON。中途断连且未收到 `done` 不算完成。普通业务或服务错误保留登录态，仅确认的 401 要求重新登录。
+
 ## 生产部署
 
 ```sh
@@ -45,7 +69,7 @@ Nginx 使用 Proxy 仓库的 `deploy/nginx.conf`，将同域 `/agent/*` 映射�
 
 ## 模型配置
 
-学习路线规划使用服务端的以下环境变量。健康检查和选书独立于模型配置，未配置时路线接口会明确提示，仍可保留选书。
+学习路线规划、内容准备和翻译批改共用以下服务端模型变量。健康检查和选书独立于模型配置，未配置时生成接口会明确提示，仍可保留选书和已缓存内容。
 
 | 变量 | 开发环境 | 部署环境 |
 | --- | --- | --- |
@@ -59,28 +83,29 @@ Nginx 使用 Proxy 仓库的 `deploy/nginx.conf`，将同域 `/agent/*` 映射�
 
 生产 Nginx 的 `/agent/` 代理需要关闭缓冲并允许长连接；参考 Proxy 仓库的 `deploy/nginx.conf`。服务端同时返回 `X-Accel-Buffering: no`。自动测试使用本地模拟模型验证 4,000 词一次完整输出；真实模型验收需要配置上述三个模型连接变量。
 
-更新时先部署 Agent，再部署 Web，使新的 `bookRevision`、`wordOrder` 字段及流式接口先就绪。数据库补列在 Agent 启动时执行，请保留原有 SQLite 文件。
+更新时先备份持久 SQLite，再部署 Agent，最后部署 Web，使每日计划字段和准备接口先就绪。数据库补列、新建学习记录表在 Agent 启动时执行，请保留原有 SQLite 文件。学习内容较多而导致模型输出截断时，调整输出预算或每日新学数量后手动重试。
 
-## 单词学习流程
+## 新词学习与进度恢复
 
-首版学习流程的目标是记住拼写和常用含义，并能在句子中用对这个词。新学时安排主动回忆，后续复习时先测再看。
+- 独立页面 `/page/learning-agent/study`：基础信息 → 逐个搭配 → 拼写 → 全部翻译题批改 → 例句听写。搭配支持上一个/下一个切换，位置随会话保存，仅最后一页提供“开始拼写”。测试参考答案在批改后展示。
+- 拼写忽略大小写和首尾空白，答错清空并重试；提示固定遮住约一半字母，开启后逐格补全缺失字母；按 Enter 校验，提示下答对后收起提示，必须重新独立拼写正确才能继续。答错清空并恢复无提示输入。音频优先遵循 Web 英美发音设置。
+- 听写优先选择含目标词原形且有音频的例句，也接受百词斩明确给出的屈折变化；遮住全部匹配位置，正确选项采用句中词形，去重后的选项顺序随会话保存。答错时仅所选项边框变红并展示中文释义（过长省略），两秒后清空状态并重新播放例句，不推进。旧会话没有缓存释义时通过已有词典接口按需查询。
+- 缺少音标、图片展示缺失状态；缺少单词音频或可用听写题时允许明确跳过并记录原因。播放失败可重试或跳过；自动播放被浏览器阻止时提供播放按钮。
+- 翻译按本词全部题目一次调用模型。模型接收服务端保存的中文、参考英文、句式提醒和用户答案，接受自然同义表达，不强制使用目标词。逐题返回 `perfect`（完全正确）、`acceptable`（大致正确）、`pattern_only`（句型正确）或 `incorrect`（完全不对）、中文评语和建议译文。
+- 所有等级均可确认后继续；修改译文会清除旧批改，须重新提交。模型结果必须覆盖全部且唯一对应的题目，完整验证后原子保存；失败保留答案，手动重试。
+- `user_agent_study_session` 保存本批选词、不可变资料/AI 快照、阶段、搭配位置、输入、提示、批改、选项顺序和跳过原因。每账号每词书最多一个未完成批次。换书后切回可继续，即使当前路线为空或每日新学为零；每日数量和路线修改从下一批生效。
+- Web 输入先写入按账号、词书和 sessionId 隔离的本地草稿，一秒防抖上传，失焦和页面内退出立即保存。恢复草稿校验会话版本和当前题目；旧页面写入返回 409，不能覆盖新进度。服务重启将未完成批改恢复为待提交，不自动消耗模型请求。
+- 拼写/听写每次错误答案各累计一次；翻译每题 `pattern_only` 或 `incorrect` 各累计一次，提示和跳过不记错。完成本词所有可用环节后 learning_count 增加一次；计数、会话推进和提交回执处于同一事务。
+- `user_agent_study_action` 以 `(session_id, action_id)` 保存提交回执。重复请求复用 actionId 和原请求体，返回已保存结果，不重复请求模型或计数；修改请求体须使用新 actionId。失败的批改须使用新 actionId 手动重试。
 
-### 新词
+| Web 接口 | 输入与结果 |
+| --- | --- |
+| `GET /agent/profile` | 增加 `learnedCount` 与 `studySession: { id, status, completed, total } \| null`，只统计当前词书 learning_count > 0 的词 |
+| `GET /agent/profile/study-session` | `{ bookRevision, session }`，当前未完成批次；没有未完成批次时返回最近完成批次，无记录则 null |
+| `POST /agent/profile/study-session/actions` | 公共字段 `sessionId, bookRevision, expectedRevision, actionId`；type 为 `save_draft / hint / previous / next / spell / listen / skip`，服务端判定阶段和答案，返回完整 session |
+| `POST /agent/profile/study-session/grade-translation` | 公共字段及 `answers: { [collocationId]: string }`；SSE `progress / done` 携带 session，`error` 携带 code/message，每十秒心跳，十分钟超时 |
 
-1. **认识单词。** 展示拼写、音标、读音和一个常用释义，配一条能体现常见搭配的例句。
-2. **回忆拼写。** 收起英文拼写，根据中文释义或读音默写一次。答不出来时可给提示。
-3. **换一句来翻译。** 给出一条新的中文句子，请用户用目标词翻成英文。新句子沿用刚学的含义和搭配。需要时可提示搭配。
-4. **反馈并修改。** AI 先检查目标词的含义和搭配，接受多种自然译法。优先指出一处最影响本词用法的问题，让用户改一次。
-
-例如，学习 `avoid` 时先看 `avoid doing something` 和例句 *She avoids driving in heavy traffic.*，再翻译「我尽量避免在晚上喝咖啡。」参考译法为 *I try to avoid drinking coffee at night.*。如果用户写成 `avoid to drink`，提示「`avoid` 后接动名词，把 `to drink` 改成 `drinking`」。
-
-### 复习
-
-隔天可以按上次的表现选一道题，答对就进入下一个词，有错再展开释义、例句或搭配。
-
-- **拼错的词**先默写。
-- **用错含义或搭配的词**换一句再翻译。
-- **靠提示答出的词**先收起提示，让用户独立作答。
+学习动作/批改接口请求体上限 32 KiB，单题译文最多 2,000 字符；原档案接口保留 4 KiB 上限。所有接口从 access_token 验证账号，不接受客户端指定用户 ID。现有 `/api/learning-agent/*` 服务端映射保持一致。
 
 ## 后续计划
 
