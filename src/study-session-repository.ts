@@ -7,7 +7,10 @@ import type { GradeCommand, StudyAction, StudySession } from './study-session.js
 import type { PreparedWord } from './word-content.js';
 import { translationGradesSchema } from './translation-grader.js';
 
-export function createStudySessionRepository(database: DatabaseSync) {
+export function createStudySessionRepository(
+  database: DatabaseSync,
+  options: { onCompleted?: (session: StudySession, completedAt: string) => void } = {},
+) {
   database.exec(`
     CREATE TABLE IF NOT EXISTS user_agent_study_session (
       id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, book_id INTEGER NOT NULL,
@@ -38,10 +41,10 @@ export function createStudySessionRepository(database: DatabaseSync) {
     return typeof value === 'string' ? sessionSchema.parse(JSON.parse(value)) : null;
   }
 
-  function persist(session: StudySession): void {
+  function persist(session: StudySession, updatedAt = new Date().toISOString()): void {
     database
       .prepare('UPDATE user_agent_study_session SET status = ?, state = ?, updated_at = ? WHERE id = ?')
-      .run(session.status, JSON.stringify(session), new Date().toISOString(), session.id);
+      .run(session.status, JSON.stringify(session), updatedAt, session.id);
   }
 
   // A previous process cannot still deliver these results after restart.
@@ -317,8 +320,13 @@ export function createStudySessionRepository(database: DatabaseSync) {
 
         session.revision++;
         session.lastActionId = command.actionId;
-        persist(session);
+        const updatedAt = new Date().toISOString();
+        persist(session, updatedAt);
         record(command, session, 'complete');
+
+        if (session.status === 'completed') {
+          options.onCompleted?.(session, updatedAt);
+        }
 
         return session;
       });

@@ -15,8 +15,10 @@ import { actionSchema, gradeCommandSchema, currentWord } from './study-session.j
 import type { GradeCommand } from './study-session.js';
 import { createTranslationGrader } from './translation-grader.js';
 import type { TranslationGrader } from './translation-grader.js';
-import { createStudySummaryGenerator, validateTeachingContent } from './study-summary.js';
-import type { StudySummary, StudySummaryGenerator } from './study-summary.js';
+import {
+  createStudyAssessmentGenerator, createStudySuggestionsGenerator, validateAssessmentContent, validateSuggestionsContent,
+} from './study-summary.js';
+import type { StudyAssessmentGenerator, StudySuggestionsGenerator, SummaryPart } from './study-summary.js';
 
 const profilePath = '/api/learning-agent/profile';
 const selectBookBody = z.strictObject({ bookId: z.number().int().positive() });
@@ -30,13 +32,14 @@ const prepareWordBody = z.strictObject({
   topicId: z.number().int().positive(),
 });
 const planBody = z.strictObject({ dailyNew: z.number().int().nonnegative(), dailyReview: z.number().int().nonnegative() });
+const summaryBody = z.strictObject({ part: z.enum(['assessment', 'suggestions']).optional() });
 
 function sendJson(response: ServerResponse, status: number, body: unknown): void {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
   response.end(JSON.stringify(body));
 }
 
-async function readBody(request: IncomingMessage, limit = 4096): Promise<unknown> {
+async function readBody(request: IncomingMessage, limit = 4096, allowEmpty = false): Promise<unknown> {
   const chunks: Buffer[] = [];
   let size = 0;
 
@@ -49,6 +52,10 @@ async function readBody(request: IncomingMessage, limit = 4096): Promise<unknown
     }
 
     chunks.push(bytes);
+  }
+
+  if (allowEmpty && size === 0) {
+    return {};
   }
 
   try {
@@ -81,7 +88,8 @@ export function createAgentServer(
     preparationTimeoutMs?: number;
     translationGrader?: TranslationGrader;
     gradingTimeoutMs?: number;
-    summaryGenerator?: StudySummaryGenerator;
+    assessmentGenerator?: StudyAssessmentGenerator;
+    suggestionsGenerator?: StudySuggestionsGenerator;
     summaryTimeoutMs?: number;
   } = {},
 ) {
@@ -97,14 +105,17 @@ export function createAgentServer(
   const generateWords = options.wordGenerator ?? createWordGenerator();
   const gradeTranslation = options.translationGrader ?? createTranslationGrader();
   const activeGrades = new Map<number, AbortController>();
-  const generateSummary = options.summaryGenerator ?? createStudySummaryGenerator();
-  type SummaryEvent = { type: 'done'; summary: StudySummary } | { type: 'error'; code: number; message: string };
+  const generateAssessment = options.assessmentGenerator ?? createStudyAssessmentGenerator();
+  const generateSuggestions = options.suggestionsGenerator ?? createStudySuggestionsGenerator();
+  let closing = false;
   const activeSummaries = new Map<string, {
+    userId: number;
     sessionId: string;
+    part: SummaryPart;
     attemptId: string;
     stopped: boolean;
     controller: AbortController;
-    observers: Set<(event: SummaryEvent) => void>;
+    observers: Set<() => void>;
     promise: Promise<void>;
   }>();
 
@@ -483,59 +494,99 @@ export function createAgentServer(
     }
   }
 
-  async function streamSummary(response: ServerResponse, userId: number, sessionId: string): Promise<void> {
-    const summary = profiles.summaries.get(userId, sessionId);
-    const key = `${userId}:${sessionId}`;
-    let task = activeSummaries.get(key);
+  function startSummaryPart(userId: number, sessionId: string, part: SummaryPart) {
+    if (closing) {
+      throw new RequestError(503, '服务已关闭，小结生成已中断，请重试');
+    }
 
-    if (!task && summary.teaching.status !== 'ready') {
-      const started = profiles.summaries.begin(userId, sessionId);
-      const controller = new AbortController();
-      const observers = new Set<(event: SummaryEvent) => void>();
-      const running = { sessionId, attemptId: started.attemptId, stopped: false, controller, observers, promise: Promise.resolve() };
-      activeSummaries.set(key, running);
-      const timeout = setTimeout(() => controller.abort(new RequestError(504, '学习小结生成超时，请重试')), options.summaryTimeoutMs ?? 600_000);
-      running.promise = Promise.resolve().then(async () => {
-        let onAbort = () => {};
+    const key = `${userId}:${sessionId}:${part}`;
+    const existing = activeSummaries.get(key);
 
-        try {
-          controller.signal.throwIfAborted();
-          const aborted = new Promise<never>((_resolve, reject) => {
-            onAbort = () => reject(controller.signal.reason);
-            controller.signal.addEventListener('abort', onAbort, { once: true });
-          });
-          const output = started.summary.evidence.length ? await Promise.race([
-            generateSummary(started.summary, controller.signal), aborted,
-          ]) : { cards: [], strengths: [] };
-          controller.signal.throwIfAborted();
-          const content = validateTeachingContent(output, started.summary);
-          profiles.summaries.finish(sessionId, started.attemptId, content);
-          const result = profiles.summaries.get(userId, sessionId);
+    if (existing) {
+      return existing;
+    }
 
-          for (const observer of observers) {
-            observer({ type: 'done', summary: result });
-          }
-        } catch (error) {
-          const reason = controller.signal.aborted ? controller.signal.reason : error;
-          const failure = reason instanceof RequestError ? reason : new RequestError(502, '学习小结生成失败，请重试');
-          if (!running.stopped) {
-            profiles.summaries.fail(sessionId, started.attemptId, failure.message);
-          }
+    const started = profiles.summaries.begin(userId, sessionId, part);
+    const controller = new AbortController();
+    const observers = new Set<() => void>();
+    const running = { userId, sessionId, part, attemptId: started.attemptId, stopped: false, controller, observers, promise: Promise.resolve() };
+    activeSummaries.set(key, running);
+    const label = part === 'assessment' ? '评分与评价' : '改进建议';
+    const timeout = setTimeout(
+      () => controller.abort(new RequestError(504, `${label}生成超时，请重试`)), options.summaryTimeoutMs ?? 600_000,
+    );
 
-          for (const observer of observers) {
-            observer({ type: 'error', code: failure.status, message: failure.message });
-          }
-        } finally {
-          clearTimeout(timeout);
-          controller.signal.removeEventListener('abort', onAbort);
-          observers.clear();
+    // Register viewers before starting either independent model request.
+    running.promise = Promise.resolve().then(async () => {
+      let onAbort = () => {};
 
-          if (activeSummaries.get(key) === running) {
-            activeSummaries.delete(key);
+      try {
+        controller.signal.throwIfAborted();
+        const aborted = new Promise<never>((_resolve, reject) => {
+          onAbort = () => reject(controller.signal.reason);
+          controller.signal.addEventListener('abort', onAbort, { once: true });
+        });
+        const generation = part === 'assessment' ?
+          generateAssessment(started.summary, profiles.summaries.recentAssessments(userId, sessionId), controller.signal) :
+          generateSuggestions(started.summary, controller.signal);
+        const output = await Promise.race([generation, aborted]);
+        controller.signal.throwIfAborted();
+
+        if (part === 'assessment') {
+          profiles.summaries.finishAssessment(sessionId, started.attemptId, validateAssessmentContent(output));
+        } else {
+          profiles.summaries.finishSuggestions(sessionId, started.attemptId, validateSuggestionsContent(output, started.summary));
+        }
+      } catch (error) {
+        const reason = controller.signal.aborted ? controller.signal.reason : error;
+        const failure = reason instanceof RequestError ? reason : new RequestError(502, `${label}生成失败，请重试`);
+
+        if (!running.stopped) {
+          profiles.summaries.fail(sessionId, part, started.attemptId, failure.message);
+        }
+      } finally {
+        clearTimeout(timeout);
+        controller.signal.removeEventListener('abort', onAbort);
+
+        // Each observer reads the latest saved snapshot, so one result cannot overwrite the other.
+        for (const observer of observers) {
+          try {
+            observer();
+          } catch (error) {
+            console.error('推送学习小结进度失败', { sessionId, part }, error);
           }
         }
-      });
-      task = running;
+
+        observers.clear();
+
+        if (activeSummaries.get(key) === running) {
+          activeSummaries.delete(key);
+        }
+      }
+    });
+
+    return running;
+  }
+
+  async function streamSummary(response: ServerResponse, userId: number, sessionId: string, part?: SummaryPart): Promise<void> {
+    if (closing) {
+      throw new RequestError(503, '服务已关闭，小结生成已中断，请重试');
+    }
+
+    const summary = profiles.summaries.get(userId, sessionId);
+    const parts: SummaryPart[] = part ? [part] : ['assessment', 'suggestions'];
+    const tasks: ReturnType<typeof startSummaryPart>[] = [];
+
+    for (const target of parts) {
+      const existing = activeSummaries.get(`${userId}:${sessionId}:${target}`);
+
+      if (existing) {
+        tasks.push(existing);
+      } else if (summary[target].status === 'idle' || (part && summary[target].status === 'failed')) {
+        tasks.push(startSummaryPart(userId, sessionId, target));
+      } else if (summary[target].status === 'generating') {
+        throw new RequestError(409, '学习小结正在生成，请稍后重新加载');
+      }
     }
 
     response.writeHead(200, {
@@ -545,43 +596,47 @@ export function createAgentServer(
     });
     response.flushHeaders();
     const send = (event: string, data: unknown) => {
-      if (!response.destroyed) {
+      if (!response.destroyed && !response.writableEnded) {
         response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
       }
     };
+    const observer = () => send('progress', { summary: profiles.summaries.get(userId, sessionId) });
 
-    if (!task) {
-      send('done', { summary });
-      response.end();
-
-      return;
+    for (const task of tasks) {
+      task.observers.add(observer);
     }
 
-    const observer = (event: SummaryEvent) => {
-      if (event.type === 'done') {
-        send('done', { summary: event.summary });
-      } else {
-        send('error', { code: event.code, message: event.message });
-      }
-
-      response.end();
-    };
-    task.observers.add(observer);
     // A viewer may leave or refresh without cancelling the shared, cached generation.
-    const onClose = () => task?.observers.delete(observer);
+    const onClose = () => {
+      for (const task of tasks) {
+        task.observers.delete(observer);
+      }
+    };
     response.once('close', onClose);
     const heartbeat = setInterval(() => {
       if (!response.destroyed) {
         response.write(': heartbeat\n\n');
       }
     }, options.heartbeatMs ?? 10_000);
-    send('progress', { summary: profiles.summaries.get(userId, sessionId) });
-
     try {
-      await task.promise;
+      observer();
+      const results = await Promise.allSettled(tasks.map((task) => task.promise));
+
+      if (tasks.some((task) => task.stopped)) {
+        throw new RequestError(503, '服务已关闭，小结生成已中断，请重试');
+      }
+
+      if (results.some((result) => result.status === 'rejected')) {
+        throw new RequestError(500, '学习小结保存失败，请重新加载');
+      }
+
+      send('done', { summary: profiles.summaries.get(userId, sessionId) });
+    } catch (error) {
+      const failure = error instanceof RequestError ? error : new RequestError(500, '学习小结暂时无法读取，请重新加载');
+      send('error', { code: failure.status, message: failure.message });
     } finally {
       clearInterval(heartbeat);
-      task.observers.delete(observer);
+      onClose();
       response.removeListener('close', onClose);
 
       if (!response.destroyed && !response.writableEnded) {
@@ -628,19 +683,24 @@ export function createAgentServer(
       }
 
       const body =
-        isWrite || isRoute || isPlan || isPrepare || isPrepareWord || isAction || isGrade
-          ? await readBody(request, isAction || isGrade ? 32768 : 4096)
+        isWrite || isRoute || isPlan || isPrepare || isPrepareWord || isAction || isGrade || isSummaryGenerate
+          ? await readBody(request, isAction || isGrade ? 32768 : 4096, isSummaryGenerate)
           : null;
       const selection = isWrite ? selectBookBody.safeParse(body) : null;
       const route = isRoute || isPrepare ? routeBody.safeParse(body) : null;
       const plan = isPlan ? planBody.safeParse(body) : null;
       const wordPreparation = isPrepareWord ? prepareWordBody.safeParse(body) : null;
+      const summaryGeneration = isSummaryGenerate ? summaryBody.safeParse(body) : null;
 
       if (
         (selection && !selection.success) || (route && !route.success) || (plan && !plan.success) ||
         (wordPreparation && !wordPreparation.success)
       ) {
         throw new RequestError(400, '词书、选书版本或每日计划格式无效');
+      }
+
+      if (summaryGeneration && !summaryGeneration.success) {
+        throw new RequestError(400, '请选择有效的小结生成部分');
       }
 
       const userId = await helper.getUserId(token);
@@ -666,7 +726,7 @@ export function createAgentServer(
         }
 
         if (isSummaryGenerate) {
-          await streamSummary(response, userId, id.data);
+          await streamSummary(response, userId, id.data, summaryGeneration?.success ? summaryGeneration.data.part : undefined);
         } else {
           sendJson(response, 200, { code: 200, data: profiles.summaries.get(userId, id.data) });
         }
@@ -789,9 +849,11 @@ export function createAgentServer(
   });
   const originalClose = server.close.bind(server);
   server.close = (callback) => {
+    closing = true;
+
     for (const task of activeSummaries.values()) {
       task.stopped = true;
-      profiles.summaries.fail(task.sessionId, task.attemptId, '服务已关闭，小结生成已中断，请重试');
+      profiles.summaries.fail(task.sessionId, task.part, task.attemptId, '服务已关闭，小结生成已中断，请重试');
       task.controller.abort(new RequestError(503, '服务已关闭，小结生成已中断，请重试'));
     }
 

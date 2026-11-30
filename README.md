@@ -113,19 +113,24 @@ Nginx 使用 Proxy 仓库的 `deploy/nginx.conf`，将同域 `/agent/*` 映射�
 
 ## 学习结束小结
 
-- 完成本批学习后进入独立小结页，先展示单词释义、拼写与听辨表现、翻译首次/最后一次成功批改、提示与资源跳过。本批统计从成功提交回执恢复，不读取跨批次累计错误次数；同一 actionId 不重复计数。
-- 提示后答对与最终独立答对分别记录。翻译保留自然同义表达，`acceptable` 中的轻微问题也可进入教学。旧回执缺失或损坏时，未知次数显示未记录，保留能够确认的成功事实。
-- AI 只整理已有证据，合并最多三张重点教学卡，区分实际错误和可选表达优化，包含原句最小修改、带适用条件的规则和一个新例句。重复问题按不同题目计数；小结页不提供巩固题。
-- 教学内容使用独立 SQLite 表 `user_agent_study_summary` 保存。基础小结不依赖模型；初次打开自动生成，成功后刷新复用，同批并发共享生成任务，查看连接断开不会取消任务。失败需手动重试；服务重启将未完成生成恢复为失败，避免自动重复消耗模型请求。
-- 当前词书历史按完成时间和批次编号排序，每页 20 条，通过不透明 cursor 继续读取。旧词书批次可按拥有者读取，不依赖当前选书版本。
+- 小结按“这次学得怎么样 → 学习了什么 → 待提升的地方”展示。单词概要包含常见中文释义、固定搭配，以及拼写、翻译、例句听写的错误次数／作答总次数，不展示答题过程。翻译建议区保留必要的错句与纠正示例，其余同类句子折叠。
+- 完成最后一个单词时，在保存最终提交回执的同一事务内创建 `user_agent_learning_record`，以唯一 `session_id` 防止重复建档。记录包含用户、词书、新词与复习 topicId 列表、分数、评价、完整小结 JSON、学习完成时间和创建／更新时间。当前只选新词，复习列表为空；本次不扩展复习选词。
+- 本批事实从成功提交回执生成后冻结，不读取跨批次累计错误数，也不随后续 AI 生成时间改变学习完成时间。拼写、翻译、听写分别统计，零错误单词同样保留；失败的模型批改不算作答，重复 actionId 不重复计数。资源跳过不算错误。
+- 每份报告使用两次独立、并行的 AI 调用，沿用现有模型配置。两路均收到全部单词的错误次数、尝试次数、提示与跳过情况，以及所有 `pattern_only`、`incorrect` 翻译记录的题目、参考英文、提示、用户译文和批注；`perfect`、`acceptable` 不进入错误建议。
+- **评分与评价**返回 `{ "score": 85, "evaluation": "一句简短评价" }`，分数为 AI 给出的 0–100 整数，评价最多 120 字。额外参考同一用户跨词书、本次学习之前最近三条已有 AI 评分评价的记录；历史不足不虚构进步。生成成功前分数为空，分数与评价一起保存。
+- **改进建议**返回 `spellingSuggestions` 与 `translationGroups`。拼写至少错两次的单词逐词给一条简短记忆建议；翻译按具体错因合并规则，引用实际错误证据和纠正句，同组同题不重复纠正。没有符合条件的问题时返回空列表，仍执行两次 AI 调用。
+- 两路各自保存状态、错误和尝试标识，成功部分不会被另一部分覆盖。初次打开自动生成待生成部分，刷新复用结果，同批同部分的并发请求共享任务，查看连接断开不取消生成。失败只由用户手动重试对应部分；超时或服务重启仅将运行中的部分标记失败。
+- 历史列表按当前词书筛选，展示分数、评价和两路状态；按稳定的学习完成时间和批次编号排序，每页 20 条，通过不透明 cursor 继续读取。报告按拥有者读取，不依赖当前选书版本。本功能按新数据实现，不迁移或回填原有小教学缓存。
 
 | Agent 接口 | 说明 |
 | --- | --- |
-| `GET /agent/profile/study-summaries?bookId=<id>&cursor=<cursor>` | `{ items: [{ sessionId, bookId, completedAt, totalWords, teachingStatus }], nextCursor }`，cursor 可省略 |
-| `GET /agent/profile/study-summaries/:sessionId` | 完整基础表现、证据、已保存教学和生成状态 |
-| `POST /agent/profile/study-summaries/:sessionId/generate` | SSE `progress / done` 携带 `{ summary }`，`error` 携带 code/message；十秒心跳，十分钟超时 |
+| `GET /agent/profile/study-summaries?bookId=<id>&cursor=<cursor>` | `{ items: [{ sessionId, bookId, completedAt, totalWords, score, evaluation, assessmentStatus, suggestionsStatus }], nextCursor }`，cursor 可省略 |
+| `GET /agent/profile/study-summaries/:sessionId` | 冻结的本批事实，以及 `assessment`、`suggestions` 两部分内容、状态和错误；GET 不启动 AI |
+| `POST /agent/profile/study-summaries/:sessionId/generate` | 空请求体或 `{}` 启动 idle 部分并订阅运行中任务；`{ "part": "assessment" }` 或 `{ "part": "suggestions" }` 只重试指定部分，ready 结果复用 |
 
-后端实际路径沿用 `/api/learning-agent/profile/...`，Web 使用 `/agent/...` 映射。模型连接沿用现有 AI 配置；不需重新创建学习记录或迁移现有会话 JSON。仅确认的认证失败应要求重新登录，普通模型或业务错误允许保留页面重试。
+生成接口的 SSE `progress`、`done` 均携带完整 `{ summary }`。每部分保存成功或失败后推送 progress，本次请求涉及的部分全部结束后才发送 done，允许部分状态为 failed；一路失败不会取消另一路。全局 error 携带 code/message，保留十秒心跳和每部分十分钟超时。
+
+后端实际路径沿用 `/api/learning-agent/profile/...`，Web 使用 `/agent/...` 映射。Agent 和 Web 需配套更新。仅确认的认证失败要求重新登录，普通模型或业务错误保留页面和已完成结果。
 
 ## 后续计划
 

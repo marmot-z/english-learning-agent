@@ -105,8 +105,8 @@ export function openProfileRepository(filename: string) {
     UPDATE user_agent_profile SET learning_route = ?, word_order = ?, updated_at = ?
     WHERE user_id = ? AND book_id = ? AND book_revision = ?
   `);
-  const sessions = createStudySessionRepository(database);
   const summaries = createStudySummaryRepository(database);
+  const sessions = createStudySessionRepository(database, { onCompleted: summaries.recordCompleted });
 
   function assertCurrent(userId: number, snapshot: PreparationSnapshot): void {
     sessions.assertBook(userId, snapshot.bookId, snapshot.bookRevision);

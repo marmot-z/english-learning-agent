@@ -11,10 +11,18 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import { openProfileRepository } from '../src/profile-repository.js';
 import { createAgentServer } from '../src/agent-server.js';
-import type { GradeCommand, StudyAction } from '../src/study-session.js';
+import { actionSchema, gradeCommandSchema } from '../src/study-session.js';
 import type { PreparedWord } from '../src/word-content.js';
-import { buildStudySummary, createStudySummaryGenerator, validateTeachingContent } from '../src/study-summary.js';
-import type { StudySummary, StudySummaryGenerator, TeachingContent } from '../src/study-summary.js';
+import {
+  buildStudySummary, createStudyAssessmentGenerator, createStudySuggestionsGenerator,
+  validateAssessmentContent, validateSuggestionsContent,
+} from '../src/study-summary.js';
+import type {
+  AssessmentContent, AssessmentHistoryItem, StudyAssessmentGenerator, StudySuggestionsGenerator,
+  StudySummary, SuggestionsContent, SummaryGrade, SummaryPart,
+} from '../src/study-summary.js';
+
+const assessment: AssessmentContent = { score: 83, evaluation: '这次能主动改正翻译错误，继续留意动词形式会更稳。' };
 
 function preparedWord(topicId: number, audio = true): PreparedWord {
   return {
@@ -28,23 +36,27 @@ function preparedWord(topicId: number, audio = true): PreparedWord {
     },
     aiContent: {
       commonMeanings: [{ partOfSpeech: 'v.', chinese: '避免' }],
-      collocations: [{ collocationId: 'u1', phrase: 'avoid doing', chinese: '避免做某事', exampleEn: 'I avoid driving at night.', exampleCn: '我避免夜间开车。' }],
+      collocations: [{
+        collocationId: 'u1', phrase: 'avoid doing', chinese: '避免做某事',
+        exampleEn: 'I avoid driving at night.', exampleCn: '我避免夜间开车。',
+      }],
       exercises: [{ collocationId: 'u1', chinese: '她避免喝咖啡。', referenceEn: 'She avoids drinking coffee.', hint: '注意动词形式' }],
     },
   };
 }
 
-function fixture(t: TestContext, wordCount = 1) {
+function fixture(t: TestContext, wordCount = 1, audio = true) {
   const directory = mkdtempSync(join(tmpdir(), 'agent-summary-'));
   const filename = join(directory, 'study.sqlite');
   let profiles = openProfileRepository(filename);
-  let profilesClosed = false;
   const database = new DatabaseSync(filename);
   profiles.selectBook(1, 77, '学习小结');
-  const words = Array.from({ length: wordCount }, (_, index) => preparedWord(index + 11, index === 0));
+  const words = Array.from({ length: wordCount }, (_, index) => preparedWord(index + 11, audio));
   profiles.saveLearningRoute(1, 77, 1, '路线', words.map((word) => word.topicId));
-  const profile = profiles.find(1)!;
-  const preparing = profiles.sessions.start(1, profile)!;
+  const profile = profiles.find(1);
+  assert.ok(profile);
+  const preparing = profiles.sessions.start(1, profile);
+  assert.ok(preparing);
 
   for (const word of words) {
     profiles.saveWordDetails(1, profile, word.details);
@@ -52,202 +64,93 @@ function fixture(t: TestContext, wordCount = 1) {
   }
 
   let session = profiles.sessions.ready(1, profile, preparing.id, words);
-  const command = (value: object) => ({ sessionId: session.id, expectedRevision: session.revision, bookRevision: 1, actionId: randomUUID(), ...value });
+  const command = (value: object) => ({
+    sessionId: session.id, expectedRevision: session.revision, bookRevision: 1, actionId: randomUUID(), ...value,
+  });
   const act = (value: object) => {
-    session = profiles.sessions.action(1, command(value) as StudyAction);
+    session = profiles.sessions.action(1, actionSchema.parse(command(value)));
   };
-  const grade = (value = 'perfect', answer = 'She avoids drinking coffee.') => {
-    const input = command({ answers: { u1: answer } }) as GradeCommand;
+  const grade = (value: SummaryGrade = 'perfect', answer = 'She avoids drinking coffee.') => {
+    const input = gradeCommandSchema.parse(command({ answers: { u1: answer } }));
     const begun = profiles.sessions.beginGrade(1, input);
     session = profiles.sessions.finishGrade(1, input, begun.session.revision, {
-      results: [{ collocationId: 'u1', grade: value, feedback: value === 'perfect' ? '意思准确。' : '一般现在时主语为she时，实义动词应使用第三人称单数。', suggestedEn: 'She avoids drinking coffee.' }],
+      results: [{
+        collocationId: 'u1', grade: value, feedback: value === 'perfect' ? '意思准确。' : '检查一般现在时的动词形式。',
+        suggestedEn: 'She avoids drinking coffee.',
+      }],
     });
   };
   const toSpelling = () => {
     act({ type: 'next' });
     act({ type: 'next' });
   };
-  const complete = () => {
+  const completeCurrent = () => {
+    const word = session.words[session.currentIndex];
+    assert.ok(word);
     toSpelling();
-    act({ type: 'spell', answer: 'avoid' });
+    act(audio ? { type: 'spell', answer: 'avoid' } : { type: 'skip', reason: 'missing_resource' });
     grade();
     act({ type: 'next' });
-    act({ type: 'listen', topicId: 11 });
+    act(audio ? { type: 'listen', topicId: word.topicId } : { type: 'skip', reason: 'missing_resource' });
   };
   t.after(() => {
     database.close();
-    if (!profilesClosed) {
-      profiles.close();
-    }
+    profiles.close();
     rmSync(directory, { recursive: true, force: true });
   });
 
   return {
-    filename, database, act, grade, toSpelling, complete,
+    filename, database, command, act, grade, toSpelling, completeCurrent,
     get profiles() { return profiles; },
     get session() { return session; },
     summary() { return profiles.summaries.get(1, session.id); },
-    closeProfiles() {
-      profiles.close();
-      profilesClosed = true;
-    },
     restart() {
-      if (!profilesClosed) {
-        profiles.close();
-      }
-
+      profiles.close();
       profiles = openProfileRepository(filename);
-      profilesClosed = false;
-      session = profiles.sessions.current(1, 77)!;
+      const restored = profiles.sessions.current(1, 77);
+      assert.ok(restored);
+      session = restored;
     },
   };
 }
 
-function teaching(summary: StudySummary): TeachingContent {
-  const issue = summary.evidence.find((item) => item.grade === 'incorrect');
-  const positive = summary.evidence.find((item) => item.grade === 'perfect');
+function suggestions(summary: StudySummary): SuggestionsContent {
+  const failures = summary.evidence.filter((item) => item.kind === 'translation' &&
+    (item.grade === 'pattern_only' || item.grade === 'incorrect'));
+  const examples = new Map<string, { evidenceId: string; correctedEn: string }>();
 
-  return {
-    cards: issue ? [{
-      id: 'lesson-1', kind: 'error', category: 'grammar', title: '第三人称单数', explanation: '一般现在时肯定句中，第三人称单数主语的实义动词通常使用第三人称单数形式。',
-      reminder: '先看主语和时态。', exampleEn: 'He drinks tea every morning.', exampleCn: '他每天早晨喝茶。',
-      examples: [{ evidenceId: issue.id, correctedEn: issue.expectedAnswer }], evidenceIds: [issue.id],
-    }] : [],
-    strengths: positive ? [{ text: '你已经有独立答对的记录。', evidenceIds: [positive.id] }] : [],
-  };
-}
-
-test('summary restores both words, hinted and independent success, first/final translation and resource skips', (t) => {
-  const f = fixture(t, 2);
-  f.toSpelling();
-  f.act({ type: 'spell', answer: 'aviod' });
-  f.act({ type: 'hint' });
-  f.act({ type: 'spell', answer: 'avoid' });
-  f.act({ type: 'spell', answer: 'avoid' });
-  f.grade('incorrect', 'She avoid coffee.');
-  f.act({ type: 'hint', collocationId: 'u1' });
-  f.grade();
-  f.act({ type: 'next' });
-  f.act({ type: 'listen', topicId: 99 });
-  f.act({ type: 'listen', topicId: 11 });
-  f.toSpelling();
-  f.act({ type: 'skip', reason: 'missing_resource' });
-  f.grade('acceptable', 'She avoid drinking coffee.');
-  f.act({ type: 'next' });
-  f.act({ type: 'skip', reason: 'missing_resource' });
-  const summary = f.summary();
-  assert.equal(summary.incompleteRecords, false);
-  assert.deepEqual(summary.metrics, { spellingErrors: 1, listeningErrors: 1, translationErrors: 1, skippedStages: 2 });
-  assert.deepEqual(summary.words[0]?.spelling, {
-    attempts: 3, errors: 1, hintUsed: true, hintedCorrect: true, independentCorrect: true, skipped: false, skipReason: null,
-  });
-  assert.deepEqual(summary.words[0]?.listening, { attempts: 2, errors: 1, correct: true, skipped: false, skipReason: null });
-  assert.deepEqual(summary.evidence.filter((item) => item.kind === 'listening').map((item) => [item.answer, item.expectedAnswer]), [
-    ['accept', 'avoids'], ['avoids', 'avoids'],
-  ]);
-  assert.deepEqual(summary.words[0]?.translations[0]?.attempts.map((item) => item.grade), ['incorrect', 'perfect']);
-  assert.equal(summary.words[0]?.translations[0]?.hintUsed, true);
-  assert.equal(summary.words[1]?.spelling.skipped, true);
-  assert.equal(summary.words[1]?.listening.skipped, true);
-  assert.equal(summary.words[1]?.translations[0]?.attempts[0]?.grade, 'acceptable');
-  const sameQuestion = summary.evidence.filter((item) => item.kind === 'translation' && item.topicId === 11);
-  assert.equal(new Set(sameQuestion.map((item) => item.questionId)).size, 1);
-  f.restart();
-  assert.deepEqual(f.summary(), summary);
-
-  const actions = f.database.prepare("SELECT * FROM user_agent_study_action WHERE status = 'complete'").all().map((row) => ({
-    actionId: String(row.action_id), requestJson: row.request_json, resultJson: row.result_json,
-  }));
-  const rebuilt = buildStudySummary(f.session, summary.completedAt, [...actions, ...actions]);
-  assert.deepEqual(rebuilt.metrics, summary.metrics);
-});
-
-test('missing or corrupt receipts report unknown counts while preserving proven successful answers', (t) => {
-  const f = fixture(t);
-  f.complete();
-  const action = f.database.prepare("SELECT action_id FROM user_agent_study_action WHERE json_extract(request_json, '$.type') = 'next' LIMIT 1").get();
-  f.database.prepare("UPDATE user_agent_study_action SET result_json = '{}' WHERE action_id = ?").run(String(action?.action_id));
-  const summary = f.summary();
-  assert.equal(summary.incompleteRecords, true);
-  assert.equal(summary.metrics.spellingErrors, null);
-  assert.equal(summary.words[0]?.recorded, false);
-  assert.equal(summary.words[0]?.spelling.independentCorrect, true);
-  assert.equal(summary.words[0]?.listening.correct, true);
-  assert.equal(summary.words[0]?.translations[0]?.attempts.length, 1);
-  f.database.prepare('DELETE FROM user_agent_study_action').run();
-  const missing = f.summary();
-  assert.equal(missing.words[0]?.spelling.attempts, null);
-  assert.equal(missing.words[0]?.spelling.hintUsed, null);
-  assert.equal(missing.words[0]?.translations[0]?.attempts.length, 0);
-});
-
-test('teaching rejects invented/duplicate evidence and unsupported strengths; corrupt cache only hides teaching', (t) => {
-  const f = fixture(t);
-  f.toSpelling();
-  f.act({ type: 'spell', answer: 'avoid' });
-  f.grade('incorrect', 'She avoid coffee.');
-  f.grade();
-  f.act({ type: 'next' });
-  f.act({ type: 'listen', topicId: 11 });
-  const summary = f.summary();
-  const valid = teaching(summary);
-  assert.deepEqual(validateTeachingContent(valid, summary), valid);
-  const card = valid.cards[0]!;
-  assert.throws(() => validateTeachingContent({ ...valid, cards: [{ ...card, evidenceIds: ['invented'] }] }, summary), /引用/);
-  assert.throws(() => validateTeachingContent({ ...valid, cards: [{ ...card, evidenceIds: [card.evidenceIds[0], card.evidenceIds[0]] }] }, summary), /引用/);
-  assert.throws(() => validateTeachingContent({ ...valid, strengths: [{ text: '全部正确', evidenceIds: card.evidenceIds }] }, summary), /引用/);
-  const begun = f.profiles.summaries.begin(1, summary.sessionId);
-  f.profiles.summaries.finish(summary.sessionId, begun.attemptId, valid);
-  assert.equal(f.summary().teaching.status, 'ready');
-  f.database.prepare('UPDATE user_agent_study_summary SET content = ?').run(JSON.stringify({ ...valid, cards: [{ ...card, evidenceIds: ['invented'] }] }));
-  const corrupted = f.summary();
-  assert.equal(corrupted.teaching.status, 'failed');
-  assert.equal(corrupted.totalWords, 1);
-  assert.equal(corrupted.words[0]?.recorded, true);
-  assert.equal(corrupted.teaching.cards.length, 0);
-});
-
-test('history cursor visits every batch without duplicates and enforces account ownership', (t) => {
-  const f = fixture(t);
-  f.complete();
-  const timestamp = '2026-11-30T01:00:00.000Z';
-  const insert = f.database.prepare('INSERT INTO user_agent_study_session VALUES (?, ?, ?, ?, ?, ?, ?)');
-
-  for (let index = 0; index < 22; index++) {
-    const id = randomUUID();
-    insert.run(id, 1, 77, 'completed', JSON.stringify({ ...f.session, id }), timestamp, timestamp);
+  for (const item of failures) {
+    examples.set(item.questionId, { evidenceId: item.id, correctedEn: item.expectedAnswer });
   }
 
-  const otherBook = randomUUID();
-  insert.run(otherBook, 1, 88, 'completed', JSON.stringify({ ...f.session, id: otherBook, bookId: 88 }), timestamp, timestamp);
-  const first = f.profiles.summaries.list(1, 77, null);
-  assert.equal(first.items.length, 20);
-  assert.ok(first.nextCursor);
-  const newest = randomUUID();
-  insert.run(newest, 1, 77, 'completed', JSON.stringify({ ...f.session, id: newest }), '2026-12-01T01:00:00.000Z', '2026-12-01T01:00:00.000Z');
-  const second = f.profiles.summaries.list(1, 77, first.nextCursor);
-  assert.equal(second.items.length, 3);
-  assert.equal(second.nextCursor, null);
-  assert.equal(new Set([...first.items, ...second.items].map((item) => item.sessionId)).size, 23);
-  assert.equal(f.profiles.summaries.list(1, 88, null).items.length, 1);
-  assert.equal(f.profiles.summaries.list(2, 77, null).items.length, 0);
-  assert.throws(() => f.profiles.summaries.get(2, f.session.id), /不存在/);
-  assert.throws(() => f.profiles.summaries.list(1, 77, 'bad-cursor'), /分页/);
-  f.profiles.selectBook(1, 88, '另一本');
-  assert.equal(f.profiles.summaries.get(1, f.session.id).bookId, 77);
-});
+  return {
+    spellingSuggestions: summary.words.filter((word) => (word.spelling.errors ?? 0) >= 2)
+      .map((word) => ({ topicId: word.topicId, advice: '把 avoid 拆成 a + void，先记住 void 的字母顺序。' })),
+    translationGroups: failures.length ? [{
+      errorType: '动词形式', rule: '一般现在时中，主语为第三人称单数时检查动词词尾。',
+      evidenceIds: failures.map((item) => item.id), examples: [...examples.values()],
+    }] : [],
+  };
+}
 
-test('interrupted teaching is recovered as failed and a stale attempt cannot overwrite a retry', (t) => {
-  const f = fixture(t);
-  f.complete();
-  const first = f.profiles.summaries.begin(1, f.session.id);
-  f.restart();
-  assert.equal(f.summary().teaching.status, 'failed');
-  const retry = f.profiles.summaries.begin(1, f.session.id);
-  assert.throws(() => f.profiles.summaries.finish(f.session.id, first.attemptId, { cards: [], strengths: [] }), /已变化/);
-  f.profiles.summaries.finish(f.session.id, retry.attemptId, { cards: [], strengths: [] });
-  assert.equal(f.summary().teaching.status, 'ready');
-});
+function deferred<T>() {
+  let resolve: (value: T) => void = () => {};
+  const promise = new Promise<T>((done) => { resolve = done; });
+
+  return { promise, resolve };
+}
+
+async function eventually(predicate: () => boolean): Promise<void> {
+  for (let attempt = 0; attempt < 100; attempt++) {
+    if (predicate()) {
+      return;
+    }
+
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+
+  assert.ok(predicate(), 'condition did not settle');
+}
 
 async function listen(server: Server): Promise<URL> {
   server.listen(0, '127.0.0.1');
@@ -258,10 +161,17 @@ async function listen(server: Server): Promise<URL> {
   return new URL(`http://127.0.0.1:${address.port}/`);
 }
 
-async function httpFixture(t: TestContext, f: ReturnType<typeof fixture>, generator: StudySummaryGenerator, timeoutMs = 10_000) {
-  const helper = createServer((request, response) => response.end(JSON.stringify({ code: 200, data: { user: { id: request.headers.access_token === 'other' ? 2 : 1 } } })));
+async function httpFixture(
+  t: TestContext, f: ReturnType<typeof fixture>, assessmentGenerator: StudyAssessmentGenerator,
+  suggestionsGenerator: StudySuggestionsGenerator, timeoutMs = 10_000,
+) {
+  const helper = createServer((request, response) => response.end(JSON.stringify({
+    code: 200, data: { user: { id: request.headers.access_token === 'other' ? 2 : 1 } },
+  })));
   const helperUrl = await listen(helper);
-  const agent = createAgentServer(helperUrl, f.profiles, { summaryGenerator: generator, summaryTimeoutMs: timeoutMs, heartbeatMs: 10 });
+  const agent = createAgentServer(helperUrl, f.profiles, {
+    assessmentGenerator, suggestionsGenerator, summaryTimeoutMs: timeoutMs, heartbeatMs: 10,
+  });
   const url = await listen(agent);
   t.after(async () => {
     for (const server of [agent, helper]) {
@@ -274,86 +184,396 @@ async function httpFixture(t: TestContext, f: ReturnType<typeof fixture>, genera
   return {
     agent, url,
     get: (token = 'test') => fetch(new URL(path, url), { headers: { access_token: token } }),
-    generate: (signal?: AbortSignal) => fetch(new URL(`${path}/generate`, url), { method: 'POST', headers: { access_token: 'test' }, signal }),
+    generate: (part?: SummaryPart, signal?: AbortSignal) => fetch(new URL(`${path}/generate`, url), {
+      method: 'POST', headers: { access_token: 'test', 'Content-Type': 'application/json' },
+      body: JSON.stringify(part ? { part } : {}), signal,
+    }),
   };
 }
 
-test('HTTP generation shares concurrent viewers, survives disconnects, and returns cached teaching', async (t) => {
-  const f = fixture(t);
-  f.complete();
-  let calls = 0;
-  let resolveGeneration: (value: unknown) => void = () => {};
-  const http = await httpFixture(t, f, async () => {
-    calls++;
-
-    return new Promise((resolve) => { resolveGeneration = resolve; });
-  });
-  const abort = new AbortController();
-  const first = await http.generate(abort.signal);
-  assert.equal(first.status, 200);
-  const firstReading = first.text().catch(() => 'disconnected');
-  const second = await http.generate();
-  abort.abort();
-  resolveGeneration(teaching(f.summary()));
-  const text = await second.text();
-  assert.match(text, /event: done/);
-  assert.match(text, /ready/);
-  await firstReading;
-  assert.equal(calls, 1);
-  assert.match(await (await http.generate()).text(), /event: done/);
-  assert.equal(calls, 1);
-  assert.equal((await http.get('other')).status, 404);
-  const basic = await (await http.get()).json();
-  assert.equal(basic.data.teaching.status, 'ready');
-  const history = await (await fetch(new URL('api/learning-agent/profile/study-summaries?bookId=77', http.url), { headers: { access_token: 'test' } })).json();
-  assert.equal(history.data.items.length, 1);
-  assert.equal((await fetch(new URL('api/learning-agent/profile/study-summaries?bookId=0', http.url), { headers: { access_token: 'test' } })).status, 400);
-});
-
-test('HTTP failure preserves basic results and retries only on an explicit generate request', async (t) => {
-  const f = fixture(t);
-  f.complete();
-  let calls = 0;
-  const http = await httpFixture(t, f, async () => {
-    calls++;
-
-    return calls === 1 ? { cards: [{ id: 'invalid' }], strengths: [] } : teaching(f.summary());
-  });
-  assert.match(await (await http.generate()).text(), /event: error/);
-  const failed = await (await http.get()).json();
-  assert.equal(failed.data.teaching.status, 'failed');
-  assert.equal(failed.data.words.length, 1);
-  await http.get();
-  assert.equal(calls, 1);
-  assert.match(await (await http.generate()).text(), /event: done/);
-  assert.equal(calls, 2);
-});
-
-test('HTTP timeout and server close settle generators even when a model ignores its abort signal', async (t) => {
-  const f = fixture(t);
-  f.complete();
-  const http = await httpFixture(t, f, async () => new Promise(() => {}), 30);
-  assert.match(await (await http.generate()).text(), /504/);
-  assert.equal(f.summary().teaching.status, 'failed');
-  const response = await http.generate();
-  const reading = response.text();
-  http.agent.once('close', () => f.closeProfiles());
-  await new Promise<void>((resolve) => http.agent.close(() => resolve()));
-  assert.match(await reading, /503/);
-  f.restart();
-  assert.equal(f.summary().teaching.status, 'failed');
-});
-
-test('summary model uses the saved evidence, no exercises, and the configured OpenAI-compatible stream', async (t) => {
-  const f = fixture(t);
+function completeWithErrors(f: ReturnType<typeof fixture>): void {
   f.toSpelling();
+  f.act({ type: 'spell', answer: 'aviod' });
+  f.act({ type: 'hint' });
+  f.act({ type: 'spell', answer: 'avioid' });
   f.act({ type: 'spell', answer: 'avoid' });
   f.grade('incorrect', 'She avoid coffee.');
+  f.act({ type: 'hint', collocationId: 'u1' });
+  f.grade('pattern_only', 'She avoid tea.');
+  f.grade('acceptable', 'She avoids coffee.');
   f.grade();
   f.act({ type: 'next' });
+  f.act({ type: 'listen', topicId: 99 });
   f.act({ type: 'listen', topicId: 11 });
+}
+
+test('completion freezes all words, zero error counts, meanings and collocations before either AI request', (t) => {
+  const f = fixture(t, 2);
+  f.completeCurrent();
+  assert.equal(f.database.prepare('SELECT count(*) AS count FROM user_agent_learning_record').get()?.count, 0);
+  f.completeCurrent();
   const summary = f.summary();
-  let captured: Record<string, unknown> | null = null;
+  assert.equal(summary.incompleteRecords, false);
+  assert.deepEqual(summary.newTopicIds, [11, 12]);
+  assert.deepEqual(summary.reviewTopicIds, []);
+  assert.deepEqual(summary.metrics, { spellingErrors: 0, listeningErrors: 0, translationErrors: 0, skippedStages: 0 });
+  assert.deepEqual(summary.assessment, { status: 'idle', score: null, evaluation: null, error: null });
+
+  for (const word of summary.words) {
+    assert.equal(word.spelling.errors, 0);
+    assert.equal(word.listening.errors, 0);
+    assert.deepEqual(word.translationStats, { attempts: 1, errors: 0 });
+    assert.deepEqual(word.meanings, ['避免']);
+    assert.deepEqual(word.collocations, [{ collocationId: 'u1', phrase: 'avoid doing', chinese: '避免做某事' }]);
+    assert.equal(word.translations[0]?.hint, '注意动词形式');
+  }
+
+  f.database.prepare('DELETE FROM user_agent_study_action').run();
+  f.database.prepare('UPDATE user_agent_word_learning SET error_count = 999, last_ai_content = NULL').run();
+  assert.deepEqual(f.summary(), summary);
+  f.restart();
+  assert.deepEqual(f.summary(), summary);
+});
+
+test('spelling, listening and all failed translation submissions count independently of later correction', (t) => {
+  const f = fixture(t, 2);
+  completeWithErrors(f);
+  f.toSpelling();
+  f.act({ type: 'spell', answer: 'aviod' });
+  f.act({ type: 'spell', answer: 'avoid' });
+  f.grade('acceptable');
+  f.act({ type: 'next' });
+  f.act({ type: 'listen', topicId: 12 });
+  const summary = f.summary();
+  assert.deepEqual(summary.metrics, { spellingErrors: 3, listeningErrors: 1, translationErrors: 2, skippedStages: 0 });
+  assert.deepEqual(summary.words.map((word) => word.translationStats), [{ attempts: 4, errors: 2 }, { attempts: 1, errors: 0 }]);
+  assert.equal(summary.words[0]?.spelling.hintUsed, true);
+  assert.equal(summary.words[0]?.translations[0]?.hintUsed, true);
+  const content = suggestions(summary);
+  assert.deepEqual(content.spellingSuggestions.map((item) => item.topicId), [11]);
+  assert.equal(content.translationGroups[0]?.evidenceIds.length, 2);
+  assert.equal(content.translationGroups[0]?.examples.length, 1);
+  assert.deepEqual(validateSuggestionsContent(content, summary), content);
+});
+
+test('final skip and its record are atomic; replay does not duplicate records or learning count', (t) => {
+  const f = fixture(t, 1, false);
+  f.toSpelling();
+  f.act({ type: 'skip', reason: 'missing_resource' });
+  f.grade();
+  f.act({ type: 'next' });
+  const input = actionSchema.parse(f.command({ type: 'skip', reason: 'missing_resource' }));
+  f.database.exec(`CREATE TRIGGER reject_learning_record BEFORE INSERT ON user_agent_learning_record
+    BEGIN SELECT RAISE(ABORT, 'record write failed'); END;`);
+  assert.throws(() => f.profiles.sessions.action(1, input), /record write failed/);
+  assert.equal(f.profiles.sessions.current(1, 77)?.stage, 'listening');
+  assert.equal(f.profiles.learnedCount(1, 77), 0);
+  assert.equal(f.database.prepare('SELECT count(*) AS count FROM user_agent_study_action WHERE action_id = ?').get(input.actionId)?.count, 0);
+  f.database.exec('DROP TRIGGER reject_learning_record');
+  const completed = f.profiles.sessions.action(1, input);
+  assert.equal(completed.status, 'completed');
+  assert.deepEqual(f.profiles.sessions.action(1, input), completed);
+  assert.equal(f.profiles.learnedCount(1, 77), 1);
+  assert.equal(f.database.prepare('SELECT count(*) AS count FROM user_agent_learning_record').get()?.count, 1);
+  const summary = f.profiles.summaries.get(1, completed.id);
+  assert.equal(summary.metrics.skippedStages, 2);
+  assert.equal(summary.words[0]?.spelling.skipped, true);
+  assert.equal(summary.words[0]?.listening.skipped, true);
+});
+
+test('record builder de-duplicates action IDs and preserves unknown counts for corrupt input', (t) => {
+  const f = fixture(t);
+  f.completeCurrent();
+  const actions = f.database.prepare("SELECT action_id, request_json, result_json FROM user_agent_study_action WHERE status = 'complete'")
+    .all().map((row) => ({ actionId: String(row.action_id), requestJson: row.request_json, resultJson: row.result_json }));
+  const original = f.summary();
+  assert.deepEqual(buildStudySummary(f.session, original.completedAt, [...actions, ...actions]).metrics, original.metrics);
+  const damaged = buildStudySummary(f.session, original.completedAt, [
+    ...actions, { actionId: randomUUID(), requestJson: '{}', resultJson: '{}' },
+  ]);
+  assert.equal(damaged.incompleteRecords, true);
+  assert.equal(damaged.metrics.spellingErrors, null);
+});
+
+test('suggestions enforce the spelling threshold, failed evidence coverage and per-type/per-question de-duplication', (t) => {
+  const f = fixture(t, 2);
+  completeWithErrors(f);
+  f.toSpelling();
+  f.act({ type: 'spell', answer: 'aviod' });
+  f.act({ type: 'spell', answer: 'avioid' });
+  f.act({ type: 'spell', answer: 'avoiid' });
+  f.act({ type: 'spell', answer: 'avoid' });
+  f.grade('incorrect', 'She avoid milk.');
+  f.act({ type: 'next' });
+  f.act({ type: 'listen', topicId: 12 });
+  const summary = f.summary();
+  const valid = suggestions(summary);
+  const group = valid.translationGroups[0];
+  const spelling = valid.spellingSuggestions[0];
+  const acceptable = summary.evidence.find((item) => item.grade === 'acceptable');
+  assert.ok(group && spelling && acceptable);
+  assert.equal(group.examples.length, 2);
+  assert.equal(group.evidenceIds.length, 3);
+  const sorted = validateSuggestionsContent(valid, summary);
+  assert.deepEqual(sorted.spellingSuggestions.map((item) => item.topicId), [12, 11]);
+  assert.deepEqual(sorted.translationGroups, valid.translationGroups);
+  const tied = {
+    ...summary,
+    words: summary.words.map((word) => ({ ...word, spelling: { ...word.spelling, errors: 2 } })),
+  };
+  assert.deepEqual(validateSuggestionsContent({
+    ...valid, spellingSuggestions: [...valid.spellingSuggestions].reverse(),
+  }, tied).spellingSuggestions.map((item) => item.topicId), [11, 12]);
+  assert.throws(() => validateSuggestionsContent({ ...valid, spellingSuggestions: [] }, summary));
+  assert.throws(() => validateSuggestionsContent({ ...valid, spellingSuggestions: [spelling, spelling] }, summary));
+  assert.throws(() => validateSuggestionsContent({ ...valid, spellingSuggestions: [{ ...spelling, topicId: 999 }] }, summary));
+  assert.throws(() => validateSuggestionsContent({ ...valid, translationGroups: [] }, summary));
+  assert.throws(() => validateSuggestionsContent({ ...valid, translationGroups: [group, group] }, summary));
+  assert.throws(() => validateSuggestionsContent({
+    ...valid, translationGroups: [group, { ...group, errorType: ' 动词 形式 ' }],
+  }, summary));
+  assert.throws(() => validateSuggestionsContent({ ...valid, translationGroups: [{ ...group, evidenceIds: ['invented'] }] }, summary));
+  assert.throws(() => validateSuggestionsContent({
+    ...valid, translationGroups: [{ ...group, evidenceIds: [...group.evidenceIds, acceptable.id] }],
+  }, summary));
+  assert.throws(() => validateSuggestionsContent({
+    ...valid, translationGroups: [{ ...group, evidenceIds: group.evidenceIds.slice(0, 1), examples: group.examples.slice(0, 1) }],
+  }, summary));
+  assert.throws(() => validateSuggestionsContent({
+    ...valid, translationGroups: [{ ...group, examples: group.examples.slice(0, 1) }],
+  }, summary));
+  assert.throws(() => validateSuggestionsContent({
+    ...valid, translationGroups: [{
+      ...group, examples: group.evidenceIds.map((evidenceId) => ({ evidenceId, correctedEn: 'She avoids coffee.' })),
+    }],
+  }, summary));
+});
+
+test('assessment validates the AI score/evaluation pair without substituting a deterministic score', () => {
+  assert.deepEqual(validateAssessmentContent(assessment), assessment);
+
+  for (const score of [-1, 101, 12.5, NaN, Infinity, null, '80']) {
+    assert.throws(() => validateAssessmentContent({ ...assessment, score }));
+  }
+
+  assert.throws(() => validateAssessmentContent({ score: 80, evaluation: '' }));
+  assert.throws(() => validateAssessmentContent({ score: 80, evaluation: '好'.repeat(121) }));
+  assert.throws(() => validateAssessmentContent({ score: 80 }));
+});
+
+test('ready assessment survives restart; a stale suggestions attempt cannot overwrite its successful retry', (t) => {
+  const f = fixture(t);
+  f.completeCurrent();
+  const evaluation = f.profiles.summaries.begin(1, f.session.id, 'assessment');
+  f.profiles.summaries.finishAssessment(f.session.id, evaluation.attemptId, assessment);
+  const old = f.profiles.summaries.begin(1, f.session.id, 'suggestions');
+  f.restart();
+  assert.equal(f.summary().assessment.status, 'ready');
+  assert.equal(f.summary().assessment.score, 83);
+  assert.equal(f.summary().assessment.evaluation, assessment.evaluation);
+  assert.equal(f.summary().suggestions.status, 'failed');
+  const retry = f.profiles.summaries.begin(1, f.session.id, 'suggestions');
+  assert.throws(() => f.profiles.summaries.finishSuggestions(f.session.id, old.attemptId, suggestions(f.summary())));
+  f.profiles.summaries.finishSuggestions(f.session.id, retry.attemptId, suggestions(f.summary()));
+  f.profiles.summaries.fail(f.session.id, 'suggestions', old.attemptId, 'stale failure');
+  assert.equal(f.summary().suggestions.status, 'ready');
+  assert.equal(f.summary().assessment.score, 83);
+});
+
+test('HTTP always makes two independent requests, even for a correct session, and shares work across disconnected viewers', async (t) => {
+  const f = fixture(t);
+  f.completeCurrent();
+  let assessments = 0;
+  let recommendations = 0;
+  const result = deferred<unknown>();
+  const http = await httpFixture(t, f, async () => {
+    assessments++;
+
+    return result.promise;
+  }, async () => {
+    recommendations++;
+
+    return suggestions(f.summary());
+  });
+  const abort = new AbortController();
+  const first = await http.generate(undefined, abort.signal);
+  const firstReading = first.text().catch(() => 'disconnected');
+  const second = await http.generate();
+  const secondReading = second.text();
+  abort.abort();
+  await eventually(() => recommendations === 1 && assessments === 1);
+  result.resolve(assessment);
+  const text = await secondReading;
+  assert.match(text, /event: done/);
+  assert.match(text, /"score":83/);
+  await firstReading;
+  assert.equal(assessments, 1);
+  assert.equal(recommendations, 1);
+  assert.match(await (await http.generate()).text(), /event: done/);
+  assert.equal(assessments, 1);
+  assert.equal(recommendations, 1);
+  assert.equal((await http.get('other')).status, 404);
+});
+
+test('HTTP publishes each part without closing early, in either model completion order', async (t) => {
+  for (const firstPart of ['assessment', 'suggestions'] as const) {
+    await t.test(firstPart, async (child) => {
+      const f = fixture(child);
+      f.completeCurrent();
+      const evaluation = deferred<unknown>();
+      const recommendation = deferred<unknown>();
+      const http = await httpFixture(child, f, async () => evaluation.promise, async () => recommendation.promise);
+      const response = await http.generate();
+      let ended = false;
+      const reading = response.text().then((text) => {
+        ended = true;
+
+        return text;
+      });
+      const secondPart = firstPart === 'assessment' ? 'suggestions' : 'assessment';
+
+      if (firstPart === 'assessment') {
+        evaluation.resolve(assessment);
+      } else {
+        recommendation.resolve(suggestions(f.summary()));
+      }
+
+      await eventually(() => f.summary()[firstPart].status === 'ready');
+      assert.equal(f.summary()[secondPart].status, 'generating');
+      assert.equal(ended, false);
+
+      if (secondPart === 'assessment') {
+        evaluation.resolve(assessment);
+      } else {
+        recommendation.resolve(suggestions(f.summary()));
+      }
+
+      const text = await reading;
+      assert.equal(f.summary().assessment.status, 'ready');
+      assert.equal(f.summary().suggestions.status, 'ready');
+      assert.ok(text.indexOf('event: progress') < text.indexOf('event: done'));
+      assert.equal((text.match(/event: done/g) ?? []).length, 1);
+    });
+  }
+});
+
+test('HTTP preserves successful suggestions after assessment fails and retries only an explicitly chosen failed part', async (t) => {
+  const f = fixture(t);
+  f.completeCurrent();
+  let assessments = 0;
+  let recommendations = 0;
+  const recommendation = deferred<unknown>();
+  const http = await httpFixture(t, f, async () => {
+    assessments++;
+
+    return assessments === 1 ? { score: 83 } : assessment;
+  }, async () => {
+    recommendations++;
+
+    return recommendation.promise;
+  });
+  const response = await http.generate();
+  const reading = response.text();
+  await eventually(() => f.summary().assessment.status === 'failed');
+  assert.equal(f.summary().assessment.score, null);
+  assert.equal(f.summary().assessment.evaluation, null);
+  assert.equal(f.summary().suggestions.status, 'generating');
+  recommendation.resolve(suggestions(f.summary()));
+  assert.match(await reading, /event: done/);
+  assert.equal(f.summary().suggestions.status, 'ready');
+  await http.get();
+  await (await http.generate()).text();
+  assert.equal(assessments, 1);
+  assert.equal(recommendations, 1);
+  assert.match(await (await http.generate('assessment')).text(), /event: done/);
+  assert.equal(assessments, 2);
+  assert.equal(recommendations, 1);
+  assert.equal(f.summary().assessment.score, 83);
+});
+
+test('HTTP timeout preserves assessment and ignores an abort-ignoring model result after a successful retry', async (t) => {
+  const f = fixture(t);
+  f.completeCurrent();
+  let calls = 0;
+  const late = deferred<unknown>();
+  const http = await httpFixture(t, f, async () => assessment, async () => {
+    calls++;
+
+    return calls === 1 ? late.promise : suggestions(f.summary());
+  }, 40);
+  assert.match(await (await http.generate()).text(), /event: done/);
+  assert.equal(f.summary().assessment.status, 'ready');
+  assert.equal(f.summary().suggestions.status, 'failed');
+  assert.match(f.summary().suggestions.error ?? '', /超时/);
+  await (await http.generate('suggestions')).text();
+  late.resolve({ spellingSuggestions: [{ topicId: 999, advice: 'stale' }], translationGroups: [] });
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  assert.equal(f.summary().suggestions.status, 'ready');
+  assert.equal(f.summary().suggestions.error, null);
+  assert.equal(f.summary().assessment.score, 83);
+});
+
+test('server close settles both running parts even when the models ignore abort', async (t) => {
+  const f = fixture(t);
+  f.completeCurrent();
+  const http = await httpFixture(t, f, async () => new Promise(() => {}), async () => new Promise(() => {}));
+  const response = await http.generate();
+  const reading = response.text();
+  await new Promise<void>((resolve) => http.agent.close(() => resolve()));
+  assert.match(await reading, /503/);
+  assert.equal(f.summary().assessment.status, 'failed');
+  assert.equal(f.summary().suggestions.status, 'failed');
+});
+
+test('history uses completion order across books, excludes current/future/unassessed records, and paginates without duplicates', (t) => {
+  const f = fixture(t);
+  f.completeCurrent();
+  const seed = (completedAt: string, bookId = 77, userId = 1, evaluated = true) => {
+    const session = { ...f.session, id: randomUUID(), bookId, userId };
+    f.profiles.summaries.recordCompleted(session, completedAt);
+
+    if (evaluated) {
+      const begun = f.profiles.summaries.begin(userId, session.id, 'assessment');
+      f.profiles.summaries.finishAssessment(session.id, begun.attemptId, assessment);
+    }
+
+    return session.id;
+  };
+  const oldest = seed('2020-01-01T01:00:00.000Z');
+  const third = seed('2020-01-02T01:00:00.000Z', 88);
+  const second = seed('2020-01-03T01:00:00.000Z');
+  const first = seed('2020-01-04T01:00:00.000Z', 99);
+  seed('2020-01-05T01:00:00.000Z', 77, 1, false);
+  seed('2020-01-06T01:00:00.000Z', 77, 2);
+  seed('2099-01-01T01:00:00.000Z');
+  const recent = f.profiles.summaries.recentAssessments(1, f.session.id);
+  assert.deepEqual(recent.map((item) => item.sessionId), [first, second, third]);
+  assert.ok(recent.every((item) => item.score === 83 && item.evaluation === assessment.evaluation));
+  assert.ok(!recent.some((item) => item.sessionId === oldest));
+  assert.throws(() => f.profiles.summaries.get(2, f.session.id));
+
+  for (let index = 0; index < 22; index++) {
+    seed('2021-01-01T01:00:00.000Z', 77, 1, false);
+  }
+
+  const page = f.profiles.summaries.list(1, 77, null);
+  assert.equal(page.items.length, 20);
+  assert.ok(page.nextCursor);
+  const next = f.profiles.summaries.list(1, 77, page.nextCursor);
+  assert.equal(next.nextCursor, null);
+  assert.equal(new Set([...page.items, ...next.items].map((item) => item.sessionId)).size, page.items.length + next.items.length);
+  assert.ok([...page.items, ...next.items].every((item) => item.bookId === 77));
+  assert.equal(f.profiles.summaries.list(2, 77, null).items.length, 1);
+  assert.throws(() => f.profiles.summaries.list(1, 77, 'bad-cursor'));
+});
+
+test('both model requests include all words and failed translations with prompts; only assessment receives saved history', async (t) => {
+  const f = fixture(t, 2);
+  completeWithErrors(f);
+  f.completeCurrent();
+  const summary = f.summary();
+  const captured: { messages: { role: string; content: string }[]; stream: boolean }[] = [];
+  const outputs: unknown[] = [assessment, suggestions(summary)];
   const model = createServer(async (request, response) => {
     const chunks: Buffer[] = [];
 
@@ -361,24 +581,100 @@ test('summary model uses the saved evidence, no exercises, and the configured Op
       chunks.push(Buffer.from(chunk));
     }
 
-    captured = JSON.parse(Buffer.concat(chunks).toString()) as Record<string, unknown>;
+    captured.push(JSON.parse(Buffer.concat(chunks).toString()));
+    const output = outputs[captured.length - 1];
     response.writeHead(200, { 'Content-Type': 'text/event-stream' });
-    response.end(`data: ${JSON.stringify({ choices: [{ delta: { content: JSON.stringify(teaching(summary)) }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
+    response.end(`data: ${JSON.stringify({ choices: [{ delta: { content: JSON.stringify(output) }, finish_reason: 'stop' }] })}\n\ndata: [DONE]\n\n`);
   });
   const url = await listen(model);
   t.after(async () => {
     model.closeAllConnections();
     await new Promise<void>((resolve) => model.close(() => resolve()));
   });
-  const generator = createStudySummaryGenerator({ baseURL: url.href, apiKey: 'fixture', model: 'fixture' });
-  const output = await generator(summary, new AbortController().signal);
-  assert.deepEqual(validateTeachingContent(output, summary), teaching(summary));
-  assert.ok(captured);
-  const messages = (captured as Record<string, unknown>).messages as { role: string; content: string }[];
-  assert.match(messages[0]!.content, /不生成巩固题/);
-  assert.match(messages[0]!.content, /不重新判分/);
-  assert.match(messages[0]!.content, /questionId/);
-  const input = JSON.parse(messages[1]!.content);
-  assert.deepEqual(input.evidence, summary.evidence);
-  assert.equal((captured as Record<string, unknown>).stream, true);
+  const config = { baseURL: url.href, apiKey: 'fixture', model: 'fixture' };
+  const history: AssessmentHistoryItem[] = [{
+    sessionId: randomUUID(), bookId: 88, completedAt: '2020-01-01T00:00:00.000Z', totalWords: 1,
+    score: 70, evaluation: '上次需要留意动词形式。',
+  }];
+  const evaluation = await createStudyAssessmentGenerator(config)(summary, history, new AbortController().signal);
+  const recommendation = await createStudySuggestionsGenerator(config)(summary, new AbortController().signal);
+  assert.deepEqual(validateAssessmentContent(evaluation), assessment);
+  assert.deepEqual(validateSuggestionsContent(recommendation, summary), suggestions(summary));
+  assert.equal(captured.length, 2);
+
+  for (const request of captured) {
+    assert.equal(request.stream, true);
+    assert.equal(request.messages[0]?.role, 'system');
+    const input = JSON.parse(request.messages[1]?.content ?? '{}');
+    assert.equal(input.words.length, 2);
+    const zeroErrorWord = input.words.find((word: { topicId: number }) => word.topicId === 12);
+    assert.ok(zeroErrorWord);
+    assert.equal(zeroErrorWord.spellingErrors, 0);
+    assert.equal(zeroErrorWord.translationErrors, 0);
+    assert.equal(zeroErrorWord.listeningErrors, 0);
+    assert.deepEqual(input.translationErrors.map((item: { grade: string }) => item.grade), ['incorrect', 'pattern_only']);
+    assert.equal(input.translationErrors.length, 2);
+    assert.deepEqual(input.translationErrors.map((item: { answer: string }) => item.answer), ['She avoid coffee.', 'She avoid tea.']);
+    const correctedWord = input.words.find((word: { topicId: number }) => word.topicId === 11);
+    assert.equal(correctedWord.translationResults[0].firstGrade, 'incorrect');
+    assert.equal(correctedWord.translationResults[0].finalGrade, 'perfect');
+    const payload = JSON.stringify(input);
+    assert.match(payload, /She avoid coffee/);
+    assert.match(payload, /She avoid tea/);
+    assert.match(payload, /注意动词形式/);
+    assert.match(payload, /检查一般现在时的动词形式/);
+    assert.match(payload, /She avoids drinking coffee/);
+    assert.ok(input.words.some((word: { topicId: number }) => word.topicId === 12));
+  }
+
+  const assessmentInput = captured[0]?.messages[1]?.content ?? '';
+  const suggestionsInput = captured[1]?.messages[1]?.content ?? '';
+  assert.match(assessmentInput, /上次需要留意动词形式/);
+  assert.doesNotMatch(suggestionsInput, /上次需要留意动词形式/);
+});
+
+test('a request still authenticating when the server closes never starts either model afterward', async (t) => {
+  const f = fixture(t);
+  f.completeCurrent();
+  const authenticating = deferred<void>();
+  const releaseAuthentication = deferred<void>();
+  let calls = 0;
+  const helper = createServer(async (_request, response) => {
+    authenticating.resolve(undefined);
+    await releaseAuthentication.promise;
+    response.end(JSON.stringify({ code: 200, data: { user: { id: 1 } } }));
+  });
+  const helperUrl = await listen(helper);
+  const agent = createAgentServer(helperUrl, f.profiles, {
+    assessmentGenerator: async () => {
+      calls++;
+
+      return assessment;
+    },
+    suggestionsGenerator: async () => {
+      calls++;
+
+      return suggestions(f.summary());
+    },
+  });
+  const url = await listen(agent);
+  t.after(async () => {
+    for (const server of [agent, helper]) {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+  const request = fetch(new URL(`api/learning-agent/profile/study-summaries/${f.session.id}/generate`, url), {
+    method: 'POST', headers: { access_token: 'test', 'Content-Type': 'application/json' }, body: '{}',
+  });
+  await authenticating.promise;
+  const closed = new Promise<void>((resolve) => agent.close(() => resolve()));
+  releaseAuthentication.resolve(undefined);
+  const response = await request;
+  assert.equal(response.status, 503);
+  await response.text();
+  await closed;
+  assert.equal(calls, 0);
+  assert.equal(f.summary().assessment.status, 'idle');
+  assert.equal(f.summary().suggestions.status, 'idle');
 });
