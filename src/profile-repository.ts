@@ -5,6 +5,7 @@ import { z } from 'zod';
 import { RequestError } from './request-error.js';
 import type { AiContent, WordDetails } from './word-content.js';
 import { createStudySessionRepository } from './study-session-repository.js';
+import { createStudySummaryRepository } from './study-summary-repository.js';
 
 const profileRow = z.object({
   bookId: z.number().int().positive(),
@@ -105,6 +106,7 @@ export function openProfileRepository(filename: string) {
     WHERE user_id = ? AND book_id = ? AND book_revision = ?
   `);
   const sessions = createStudySessionRepository(database);
+  const summaries = createStudySummaryRepository(database);
 
   function assertCurrent(userId: number, snapshot: PreparationSnapshot): void {
     sessions.assertBook(userId, snapshot.bookId, snapshot.bookRevision);
@@ -125,6 +127,7 @@ export function openProfileRepository(filename: string) {
 
   return {
     sessions,
+    summaries,
     assertPreparationCurrent: assertCurrent,
 
     learnedCount(userId: number, bookId: number): number {

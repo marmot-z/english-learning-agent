@@ -15,6 +15,8 @@ import { actionSchema, gradeCommandSchema, currentWord } from './study-session.j
 import type { GradeCommand } from './study-session.js';
 import { createTranslationGrader } from './translation-grader.js';
 import type { TranslationGrader } from './translation-grader.js';
+import { createStudySummaryGenerator, validateTeachingContent } from './study-summary.js';
+import type { StudySummary, StudySummaryGenerator } from './study-summary.js';
 
 const profilePath = '/api/learning-agent/profile';
 const selectBookBody = z.strictObject({ bookId: z.number().int().positive() });
@@ -79,6 +81,8 @@ export function createAgentServer(
     preparationTimeoutMs?: number;
     translationGrader?: TranslationGrader;
     gradingTimeoutMs?: number;
+    summaryGenerator?: StudySummaryGenerator;
+    summaryTimeoutMs?: number;
   } = {},
 ) {
   const helper = createHelperClient(helperBaseUrl);
@@ -93,6 +97,16 @@ export function createAgentServer(
   const generateWords = options.wordGenerator ?? createWordGenerator();
   const gradeTranslation = options.translationGrader ?? createTranslationGrader();
   const activeGrades = new Map<number, AbortController>();
+  const generateSummary = options.summaryGenerator ?? createStudySummaryGenerator();
+  type SummaryEvent = { type: 'done'; summary: StudySummary } | { type: 'error'; code: number; message: string };
+  const activeSummaries = new Map<string, {
+    sessionId: string;
+    attemptId: string;
+    stopped: boolean;
+    controller: AbortController;
+    observers: Set<(event: SummaryEvent) => void>;
+    promise: Promise<void>;
+  }>();
 
   function profileData(userId: number, profile: Profile, book: CatalogBook | null) {
     // Derive counts from records so incomplete words never inflate progress.
@@ -469,7 +483,114 @@ export function createAgentServer(
     }
   }
 
-  return createServer(async (request, response) => {
+  async function streamSummary(response: ServerResponse, userId: number, sessionId: string): Promise<void> {
+    const summary = profiles.summaries.get(userId, sessionId);
+    const key = `${userId}:${sessionId}`;
+    let task = activeSummaries.get(key);
+
+    if (!task && summary.teaching.status !== 'ready') {
+      const started = profiles.summaries.begin(userId, sessionId);
+      const controller = new AbortController();
+      const observers = new Set<(event: SummaryEvent) => void>();
+      const running = { sessionId, attemptId: started.attemptId, stopped: false, controller, observers, promise: Promise.resolve() };
+      activeSummaries.set(key, running);
+      const timeout = setTimeout(() => controller.abort(new RequestError(504, '学习小结生成超时，请重试')), options.summaryTimeoutMs ?? 600_000);
+      running.promise = Promise.resolve().then(async () => {
+        let onAbort = () => {};
+
+        try {
+          controller.signal.throwIfAborted();
+          const aborted = new Promise<never>((_resolve, reject) => {
+            onAbort = () => reject(controller.signal.reason);
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+          });
+          const output = started.summary.evidence.length ? await Promise.race([
+            generateSummary(started.summary, controller.signal), aborted,
+          ]) : { cards: [], strengths: [] };
+          controller.signal.throwIfAborted();
+          const content = validateTeachingContent(output, started.summary);
+          profiles.summaries.finish(sessionId, started.attemptId, content);
+          const result = profiles.summaries.get(userId, sessionId);
+
+          for (const observer of observers) {
+            observer({ type: 'done', summary: result });
+          }
+        } catch (error) {
+          const reason = controller.signal.aborted ? controller.signal.reason : error;
+          const failure = reason instanceof RequestError ? reason : new RequestError(502, '学习小结生成失败，请重试');
+          if (!running.stopped) {
+            profiles.summaries.fail(sessionId, started.attemptId, failure.message);
+          }
+
+          for (const observer of observers) {
+            observer({ type: 'error', code: failure.status, message: failure.message });
+          }
+        } finally {
+          clearTimeout(timeout);
+          controller.signal.removeEventListener('abort', onAbort);
+          observers.clear();
+
+          if (activeSummaries.get(key) === running) {
+            activeSummaries.delete(key);
+          }
+        }
+      });
+      task = running;
+    }
+
+    response.writeHead(200, {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-transform',
+      'X-Accel-Buffering': 'no',
+    });
+    response.flushHeaders();
+    const send = (event: string, data: unknown) => {
+      if (!response.destroyed) {
+        response.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      }
+    };
+
+    if (!task) {
+      send('done', { summary });
+      response.end();
+
+      return;
+    }
+
+    const observer = (event: SummaryEvent) => {
+      if (event.type === 'done') {
+        send('done', { summary: event.summary });
+      } else {
+        send('error', { code: event.code, message: event.message });
+      }
+
+      response.end();
+    };
+    task.observers.add(observer);
+    // A viewer may leave or refresh without cancelling the shared, cached generation.
+    const onClose = () => task?.observers.delete(observer);
+    response.once('close', onClose);
+    const heartbeat = setInterval(() => {
+      if (!response.destroyed) {
+        response.write(': heartbeat\n\n');
+      }
+    }, options.heartbeatMs ?? 10_000);
+    send('progress', { summary: profiles.summaries.get(userId, sessionId) });
+
+    try {
+      await task.promise;
+    } finally {
+      clearInterval(heartbeat);
+      task.observers.delete(observer);
+      response.removeListener('close', onClose);
+
+      if (!response.destroyed && !response.writableEnded) {
+        response.end();
+      }
+    }
+  }
+
+  const server = createServer(async (request, response) => {
     const path = request.url?.split('?', 1)[0];
 
     if (request.method === 'GET' && path === '/api/learning-agent/health') {
@@ -487,8 +608,13 @@ export function createAgentServer(
     const isSession = request.method === 'GET' && path === `${profilePath}/study-session`;
     const isAction = request.method === 'POST' && path === `${profilePath}/study-session/actions`;
     const isGrade = request.method === 'POST' && path === `${profilePath}/study-session/grade-translation`;
+    const isSummaryList = request.method === 'GET' && path === `${profilePath}/study-summaries`;
+    const summaryMatch = path?.match(new RegExp(`^${profilePath}/study-summaries/([^/]+)(/generate)?$`));
+    const isSummaryRead = request.method === 'GET' && !!summaryMatch && !summaryMatch[2];
+    const isSummaryGenerate = request.method === 'POST' && !!summaryMatch && summaryMatch[2] === '/generate';
 
-    if (!isRead && !isWrite && !isRoute && !isPlan && !isPrepare && !isPrepareWord && !isSession && !isAction && !isGrade) {
+    if (!isRead && !isWrite && !isRoute && !isPlan && !isPrepare && !isPrepareWord && !isSession && !isAction && !isGrade &&
+      !isSummaryList && !isSummaryRead && !isSummaryGenerate) {
       response.writeHead(404).end();
 
       return;
@@ -518,6 +644,35 @@ export function createAgentServer(
       }
 
       const userId = await helper.getUserId(token);
+
+      if (isSummaryList) {
+        const query = new URL(request.url ?? '/', 'http://agent.local').searchParams;
+        const bookId = z.coerce.number().int().positive().safeParse(query.get('bookId'));
+
+        if (!bookId.success) {
+          throw new RequestError(400, '请选择有效的词书');
+        }
+
+        sendJson(response, 200, { code: 200, data: profiles.summaries.list(userId, bookId.data, query.get('cursor')) });
+
+        return;
+      }
+
+      if (isSummaryRead || isSummaryGenerate) {
+        const id = z.string().uuid().safeParse(summaryMatch?.[1]);
+
+        if (!id.success) {
+          throw new RequestError(400, '学习小结编号无效');
+        }
+
+        if (isSummaryGenerate) {
+          await streamSummary(response, userId, id.data);
+        } else {
+          sendJson(response, 200, { code: 200, data: profiles.summaries.get(userId, id.data) });
+        }
+
+        return;
+      }
 
       if (wordPreparation?.success) {
         await streamPreparation(response, token, userId, wordPreparation.data);
@@ -632,4 +787,16 @@ export function createAgentServer(
       sendJson(response, 500, { code: 500, message: '处理学习档案失败，请稍后重试' });
     }
   });
+  const originalClose = server.close.bind(server);
+  server.close = (callback) => {
+    for (const task of activeSummaries.values()) {
+      task.stopped = true;
+      profiles.summaries.fail(task.sessionId, task.attemptId, '服务已关闭，小结生成已中断，请重试');
+      task.controller.abort(new RequestError(503, '服务已关闭，小结生成已中断，请重试'));
+    }
+
+    return originalClose(callback);
+  };
+
+  return server;
 }

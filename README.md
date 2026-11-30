@@ -111,6 +111,22 @@ Nginx 使用 Proxy 仓库的 `deploy/nginx.conf`，将同域 `/agent/*` 映射�
 
 学习动作/批改接口请求体上限 32 KiB，单题译文最多 2,000 字符；原档案接口保留 4 KiB 上限。所有接口从 access_token 验证账号，不接受客户端指定用户 ID。现有 `/api/learning-agent/*` 服务端映射保持一致。
 
+## 学习结束小结
+
+- 完成本批学习后进入独立小结页，先展示单词释义、拼写与听辨表现、翻译首次/最后一次成功批改、提示与资源跳过。本批统计从成功提交回执恢复，不读取跨批次累计错误次数；同一 actionId 不重复计数。
+- 提示后答对与最终独立答对分别记录。翻译保留自然同义表达，`acceptable` 中的轻微问题也可进入教学。旧回执缺失或损坏时，未知次数显示未记录，保留能够确认的成功事实。
+- AI 只整理已有证据，合并最多三张重点教学卡，区分实际错误和可选表达优化，包含原句最小修改、带适用条件的规则和一个新例句。重复问题按不同题目计数；小结页不提供巩固题。
+- 教学内容使用独立 SQLite 表 `user_agent_study_summary` 保存。基础小结不依赖模型；初次打开自动生成，成功后刷新复用，同批并发共享生成任务，查看连接断开不会取消任务。失败需手动重试；服务重启将未完成生成恢复为失败，避免自动重复消耗模型请求。
+- 当前词书历史按完成时间和批次编号排序，每页 20 条，通过不透明 cursor 继续读取。旧词书批次可按拥有者读取，不依赖当前选书版本。
+
+| Agent 接口 | 说明 |
+| --- | --- |
+| `GET /agent/profile/study-summaries?bookId=<id>&cursor=<cursor>` | `{ items: [{ sessionId, bookId, completedAt, totalWords, teachingStatus }], nextCursor }`，cursor 可省略 |
+| `GET /agent/profile/study-summaries/:sessionId` | 完整基础表现、证据、已保存教学和生成状态 |
+| `POST /agent/profile/study-summaries/:sessionId/generate` | SSE `progress / done` 携带 `{ summary }`，`error` 携带 code/message；十秒心跳，十分钟超时 |
+
+后端实际路径沿用 `/api/learning-agent/profile/...`，Web 使用 `/agent/...` 映射。模型连接沿用现有 AI 配置；不需重新创建学习记录或迁移现有会话 JSON。仅确认的认证失败应要求重新登录，普通模型或业务错误允许保留页面重试。
+
 ## 后续计划
 
 - 导入百词斩助手已有的学习次数和学习计划。
