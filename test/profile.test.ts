@@ -8,8 +8,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { createAgentServer } from '../src/agent-server.js';
-import { openProfileRepository } from '../src/profile-repository.js';
+import { createAgentServer, openRepositories } from '../src/bootstrap.js';
 
 const books = [
   {
@@ -76,8 +75,8 @@ async function fixture(t: TestContext) {
     response.end(JSON.stringify({ code: 200, data: { books_info: helperState.catalog } }));
   });
   const helperUrl = await listen(helper);
-  const profiles = openProfileRepository(databasePath);
-  const agent = createAgentServer(helperUrl, profiles);
+  const repositories = openRepositories(databasePath);
+  const agent = createAgentServer(helperUrl, repositories);
   const agentUrl = await listen(agent);
   const database = new DatabaseSync(databasePath);
 
@@ -85,7 +84,7 @@ async function fixture(t: TestContext) {
     await close(agent);
     await close(helper);
     database.close();
-    profiles.close();
+    repositories.close();
     rmSync(dir, { recursive: true, force: true });
   });
 

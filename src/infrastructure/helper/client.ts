@@ -1,8 +1,8 @@
 import { z } from 'zod';
-import { RequestError } from './request-error.js';
-import type { RouteWord } from './route-types.js';
-import { wordDetailsSchema } from './word-content.js';
-import type { TopicKey, WordDetails } from './word-content.js';
+import { RequestError } from '../../shared/request-error.js';
+import type { RouteWord } from '../../modules/learning-route/types.js';
+import { wordDetailsSchema } from '../../modules/words/content.js';
+import type { TopicKey, WordDetails } from '../../modules/words/content.js';
 
 const helperResponse = z.object({
   code: z.number().int(),
@@ -343,3 +343,5 @@ export function createHelperClient(baseUrl: URL) {
     },
   };
 }
+
+export type HelperClient = ReturnType<typeof createHelperClient>;

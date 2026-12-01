@@ -1,9 +1,10 @@
 import { z } from 'zod';
-import { createHelperClient } from './helper-client.js';
-import type { PreparationSnapshot, ProfileRepository } from './profile-repository.js';
-import { RequestError } from './request-error.js';
-import { aiContentSchema, cachedAiSchema, wordDetailsSchema } from './word-content.js';
-import type { PreparationResult, PreparationUpdate, PreparedWord, TopicKey, WordGenerator } from './word-content.js';
+import type { HelperClient } from '../../infrastructure/helper/client.js';
+import type { Repositories } from '../repositories.js';
+import type { PreparationSnapshot } from '../profile/types.js';
+import { RequestError } from '../../shared/request-error.js';
+import { aiContentSchema, cachedAiSchema, wordDetailsSchema } from './content.js';
+import type { PreparationResult, PreparationUpdate, PreparedWord, TopicKey, WordGenerator } from './content.js';
 
 const keyOf = (key: TopicKey) => `${key.topic_id}:${key.word_level_id}:${key.tag_id}`;
 
@@ -11,21 +12,21 @@ interface PreparationInput {
   userId: number;
   token: string;
   snapshot: PreparationSnapshot;
-  profiles: ProfileRepository;
-  helper: ReturnType<typeof createHelperClient>;
+  repositories: Pick<Repositories, 'profiles' | 'words' | 'sessions'>;
+  helper: HelperClient;
   generate: WordGenerator;
   signal: AbortSignal;
   onUpdate: (event: PreparationUpdate) => void;
 }
 
 export async function prepareWord(input: PreparationInput & { sessionId: string; topicId: number }): Promise<PreparedWord> {
-  const { userId, token, snapshot, profiles, helper, generate, signal, onUpdate, sessionId, topicId } = input;
+  const { userId, token, snapshot, repositories, helper, generate, signal, onUpdate, sessionId, topicId } = input;
   const assertCurrent = () => {
     signal.throwIfAborted();
-    profiles.assertPreparationCurrent(userId, snapshot);
+    repositories.profiles.assertBook(userId, snapshot.bookId, snapshot.bookRevision);
   };
   assertCurrent();
-  const session = profiles.sessions.preparationTarget(userId, snapshot.bookRevision, sessionId, topicId);
+  const session = repositories.sessions.preparationTarget(userId, snapshot.bookRevision, sessionId, topicId);
   const existing = session.words.find((word) => word.topicId === topicId);
 
   if (existing) {
@@ -44,14 +45,14 @@ export async function prepareWord(input: PreparationInput & { sessionId: string;
     throw new RequestError(502, '路线中的单词缺少唯一的词书资料，请重新检查路线');
   }
 
-  const cached = profiles.findWord(userId, snapshot.bookId, topicId);
+  const cached = repositories.words.findWord(userId, snapshot.bookId, topicId);
   const parsed = wordDetailsSchema.safeParse(cached.details);
   const reusable = parsed.success && parsed.data.topicId === topicId && keyOf(parsed.data.topicKey) === keyOf(key);
   const details = reusable ? parsed.data : await helper.getWordDetails(token, key, signal);
   assertCurrent();
 
   if (!reusable) {
-    profiles.saveWordDetails(userId, snapshot, details);
+    repositories.words.saveWordDetails(userId, snapshot, details);
   }
 
   const requested = key.options.filter((id) => id !== topicId);
@@ -95,12 +96,12 @@ export async function prepareWord(input: PreparationInput & { sessionId: string;
       details.optionsReady = true;
     } finally {
       assertCurrent();
-      profiles.saveWordDetails(userId, snapshot, details);
+      repositories.words.saveWordDetails(userId, snapshot, details);
     }
   }
 
   onUpdate({ type: 'progress', stage: 'loading_details', completed: 1, total: 1 });
-  const ai = cachedAiSchema.safeParse(profiles.findWord(userId, snapshot.bookId, topicId).ai);
+  const ai = cachedAiSchema.safeParse(repositories.words.findWord(userId, snapshot.bookId, topicId).ai);
   let aiContent = ai.success ? ai.data.content : null;
 
   if (!aiContent) {
@@ -125,13 +126,13 @@ export async function prepareWord(input: PreparationInput & { sessionId: string;
     }
 
     onUpdate({ type: 'progress', stage: 'saving', completed: 0, total: 1 });
-    profiles.saveWordAi(userId, snapshot, topicId, content.data);
+    repositories.words.saveWordAi(userId, snapshot, topicId, content.data);
     aiContent = content.data;
   }
 
   assertCurrent();
   const word = { topicId, details, aiContent };
-  profiles.sessions.savePreparedWord(userId, snapshot, sessionId, word);
+  repositories.sessions.savePreparedWord(userId, snapshot, sessionId, word);
   onUpdate({ type: 'progress', stage: 'saving', completed: 1, total: 1 });
   onUpdate({ type: 'word_ready', word });
 
@@ -141,10 +142,10 @@ export async function prepareWord(input: PreparationInput & { sessionId: string;
 export async function prepareWords(
   input: PreparationInput & { prepareTarget?: (sessionId: string, topicId: number) => Promise<PreparedWord> },
 ): Promise<PreparationResult> {
-  const { userId, snapshot, profiles, signal, onUpdate } = input;
+  const { userId, snapshot, repositories, signal, onUpdate } = input;
   signal.throwIfAborted();
-  profiles.assertPreparationCurrent(userId, snapshot);
-  const session = profiles.sessions.start(userId, snapshot);
+  repositories.profiles.assertBook(userId, snapshot.bookId, snapshot.bookRevision);
+  const session = repositories.sessions.start(userId, snapshot);
   const topicIds = session?.topicIds ?? [];
   const sessionId = session?.id ?? null;
   onUpdate({ type: 'selected', topicIds });
@@ -169,7 +170,7 @@ export async function prepareWords(
       }
     } catch (error) {
       signal.throwIfAborted();
-      profiles.assertPreparationCurrent(userId, snapshot);
+      repositories.profiles.assertBook(userId, snapshot.bookId, snapshot.bookRevision);
 
       if (error instanceof RequestError && [401, 409, 504].includes(error.status)) {
         throw error;
@@ -180,9 +181,9 @@ export async function prepareWords(
     }
   }
 
-  const latest = profiles.sessions.current(userId, snapshot.bookId);
+  const latest = repositories.sessions.current(userId, snapshot.bookId);
   signal.throwIfAborted();
-  profiles.assertPreparationCurrent(userId, snapshot);
+  repositories.profiles.assertBook(userId, snapshot.bookId, snapshot.bookRevision);
 
   if (!latest || latest.id !== sessionId) {
     throw new RequestError(409, '准备批次已变化，请重新加载');

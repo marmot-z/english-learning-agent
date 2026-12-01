@@ -1,15 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import { z } from 'zod';
-import { RequestError } from './request-error.js';
-import type { StudySession } from './study-session.js';
-import {
-  buildStudySummary, parseStoredJson, studySummarySchema, summaryStatusSchema,
-  validateAssessmentContent, validateSuggestionsContent,
-} from './study-summary.js';
+import { RequestError } from '../../shared/request-error.js';
+import type { StudySession } from '../study/session.js';
+import { buildStudySummary, parseStoredJson } from './builder.js';
+import { studySummarySchema, summaryStatusSchema } from './schemas.js';
+import { validateAssessmentContent, validateSuggestionsContent } from './validators.js';
 import type {
   AssessmentContent, AssessmentHistoryItem, StudySummary, SummaryHistoryItem, SummaryPart, SuggestionsContent,
-} from './study-summary.js';
+} from './types.js';
 
 const cursorSchema = z.object({ completedAt: z.string().datetime(), sessionId: z.string().uuid() });
 const historyRowSchema = z.object({
@@ -27,38 +26,6 @@ const historySelect = `session_id AS sessionId, book_id AS bookId, completed_at 
   assessment_status AS assessmentStatus, suggestions_status AS suggestionsStatus, score, evaluation`;
 
 export function createStudySummaryRepository(database: DatabaseSync) {
-  database.exec(`
-    CREATE TABLE IF NOT EXISTS user_agent_learning_record (
-      id INTEGER PRIMARY KEY,
-      session_id TEXT NOT NULL UNIQUE,
-      user_id INTEGER NOT NULL,
-      book_id INTEGER NOT NULL,
-      new_topic_ids TEXT NOT NULL CHECK (json_valid(new_topic_ids)),
-      review_topic_ids TEXT NOT NULL CHECK (json_valid(review_topic_ids)),
-      score INTEGER CHECK (score BETWEEN 0 AND 100),
-      evaluation TEXT,
-      summary_content TEXT NOT NULL CHECK (json_valid(summary_content)),
-      assessment_status TEXT NOT NULL DEFAULT 'idle' CHECK (assessment_status IN ('idle', 'generating', 'ready', 'failed')),
-      assessment_error TEXT,
-      assessment_attempt_id TEXT,
-      suggestions_status TEXT NOT NULL DEFAULT 'idle' CHECK (suggestions_status IN ('idle', 'generating', 'ready', 'failed')),
-      suggestions_error TEXT,
-      suggestions_attempt_id TEXT,
-      completed_at TEXT NOT NULL,
-      created_at TEXT NOT NULL,
-      updated_at TEXT NOT NULL
-    ) STRICT;
-    CREATE INDEX IF NOT EXISTS learning_record_history ON user_agent_learning_record(user_id, book_id, completed_at DESC, session_id DESC);
-    CREATE INDEX IF NOT EXISTS learning_record_assessment ON user_agent_learning_record(user_id, assessment_status, completed_at DESC, id DESC);
-  `);
-
-  for (const part of ['assessment', 'suggestions'] as const) {
-    const message = part === 'assessment' ? '上次学习评价生成已中断，请重试' : '上次学习建议生成已中断，请重试';
-    database.prepare(`UPDATE user_agent_learning_record SET ${part}_status = 'failed', ${part}_error = ?, ${part}_attempt_id = NULL,
-      summary_content = json_set(summary_content, '$.${part}.status', 'failed', '$.${part}.error', ?), updated_at = ?
-      WHERE ${part}_status = 'generating'`).run(message, message, new Date().toISOString());
-  }
-
   function get(userId: number, sessionId: string): StudySummary {
     const row = database.prepare('SELECT summary_content FROM user_agent_learning_record WHERE session_id = ? AND user_id = ?').get(sessionId, userId);
 
@@ -135,6 +102,15 @@ export function createStudySummaryRepository(database: DatabaseSync) {
   }
 
   return {
+    recoverInterrupted(): void {
+      for (const part of ['assessment', 'suggestions'] as const) {
+        const message = part === 'assessment' ? '上次学习评价生成已中断，请重试' : '上次学习建议生成已中断，请重试';
+        database.prepare(`UPDATE user_agent_learning_record SET ${part}_status = 'failed', ${part}_error = ?, ${part}_attempt_id = NULL,
+          summary_content = json_set(summary_content, '$.${part}.status', 'failed', '$.${part}.error', ?), updated_at = ?
+          WHERE ${part}_status = 'generating'`).run(message, message, new Date().toISOString());
+      }
+    },
+
     get,
 
     recordCompleted(session: StudySession, completedAt: string): void {

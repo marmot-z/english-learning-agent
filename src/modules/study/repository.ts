@@ -1,41 +1,22 @@
 import { randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import type { PreparationSnapshot } from './profile-repository.js';
-import { RequestError } from './request-error.js';
-import { applyStudyAction, currentWord, initializeWord, sessionSchema, validateAnswers } from './study-session.js';
-import type { GradeCommand, StudyAction, StudySession } from './study-session.js';
-import type { PreparedWord } from './word-content.js';
-import { normalizeTranslationErrorSpans, translationGradesSchema } from './translation-grader.js';
+import type { PreparationSnapshot } from '../profile/types.js';
+import type { ProfileRepository } from '../profile/repository.js';
+import { inTransaction } from '../../infrastructure/database/transaction.js';
+import { RequestError } from '../../shared/request-error.js';
+import { applyStudyAction, currentWord, initializeWord, sessionSchema, validateAnswers } from './session.js';
+import type { GradeCommand, StudyAction, StudySession } from './session.js';
+import type { PreparedWord } from '../words/content.js';
+import { normalizeTranslationErrorSpans, translationGradesSchema } from './translation.js';
 
 export function createStudySessionRepository(
   database: DatabaseSync,
-  options: { onCompleted?: (session: StudySession, completedAt: string) => void } = {},
+  options: {
+    assertBook: ProfileRepository['assertBook'];
+    onCompleted?: (session: StudySession, completedAt: string) => void;
+  },
 ) {
-  database.exec(`
-    CREATE TABLE IF NOT EXISTS user_agent_study_session (
-      id TEXT PRIMARY KEY, user_id INTEGER NOT NULL, book_id INTEGER NOT NULL,
-      status TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
-    ) STRICT;
-    CREATE UNIQUE INDEX IF NOT EXISTS active_study_session ON user_agent_study_session(user_id, book_id) WHERE status <> 'completed';
-    CREATE TABLE IF NOT EXISTS user_agent_study_action (
-      session_id TEXT NOT NULL, action_id TEXT NOT NULL, request_json TEXT NOT NULL,
-      status TEXT NOT NULL, result_json TEXT, PRIMARY KEY (session_id, action_id)
-    ) STRICT;
-  `);
-
-  function transaction<T>(work: () => T): T {
-    database.exec('BEGIN IMMEDIATE');
-
-    try {
-      const value = work();
-      database.exec('COMMIT');
-
-      return value;
-    } catch (error) {
-      database.exec('ROLLBACK');
-      throw error;
-    }
-  }
+  const transaction = <T>(work: () => T): T => inTransaction(database, work);
 
   function decode(value: unknown): StudySession | null {
     return typeof value === 'string' ? sessionSchema.parse(JSON.parse(value)) : null;
@@ -47,28 +28,7 @@ export function createStudySessionRepository(
       .run(session.status, JSON.stringify(session), updatedAt, session.id);
   }
 
-  // A previous process cannot still deliver these results after restart.
-  transaction(() => {
-    for (const row of database.prepare("SELECT state FROM user_agent_study_session WHERE status <> 'completed'").all()) {
-      const session = decode(row.state);
-
-      if (session?.grading) {
-        session.grading = false;
-        session.revision++;
-        persist(session);
-      }
-    }
-
-    database.prepare("UPDATE user_agent_study_action SET status = 'failed' WHERE status = 'pending'").run();
-  });
-
-  function assertBook(userId: number, bookId: number, bookRevision: number): void {
-    const profile = database.prepare('SELECT book_id, book_revision FROM user_agent_profile WHERE user_id = ?').get(userId);
-
-    if (!profile || profile.book_id !== bookId || profile.book_revision !== bookRevision) {
-      throw new RequestError(409, '词书已变化，请重新加载');
-    }
-  }
+  const assertBook = options.assertBook;
 
   function active(userId: number, bookId: number): StudySession | null {
     return decode(
@@ -146,6 +106,23 @@ export function createStudySessionRepository(
   }
 
   return {
+    recoverInterrupted(): void {
+      // A previous process cannot still deliver these results after restart.
+      transaction(() => {
+        for (const row of database.prepare("SELECT state FROM user_agent_study_session WHERE status <> 'completed'").all()) {
+          const session = decode(row.state);
+
+          if (session?.grading) {
+            session.grading = false;
+            session.revision++;
+            persist(session);
+          }
+        }
+
+        database.prepare("UPDATE user_agent_study_action SET status = 'failed' WHERE status = 'pending'").run();
+      });
+    },
+
     assertBook,
     active,
 
@@ -432,3 +409,5 @@ export function createStudySessionRepository(
     },
   };
 }
+
+export type StudySessionRepository = ReturnType<typeof createStudySessionRepository>;

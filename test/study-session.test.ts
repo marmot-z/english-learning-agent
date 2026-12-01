@@ -9,13 +9,12 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { test } from 'node:test';
 import type { TestContext } from 'node:test';
-import { openProfileRepository } from '../src/profile-repository.js';
-import { createAgentServer } from '../src/agent-server.js';
-import { createListening, spellingMask } from '../src/study-session.js';
-import type { GradeCommand, StudyAction } from '../src/study-session.js';
-import { aiContentSchema } from '../src/word-content.js';
-import type { PreparedWord } from '../src/word-content.js';
-import { createTranslationGrader } from '../src/translation-grader.js';
+import { createAgentServer, openRepositories } from '../src/bootstrap.js';
+import { createListening, spellingMask } from '../src/modules/study/session.js';
+import type { GradeCommand, StudyAction } from '../src/modules/study/session.js';
+import { aiContentSchema } from '../src/modules/words/content.js';
+import type { PreparedWord } from '../src/modules/words/content.js';
+import { createTranslationGrader } from '../src/modules/study/translation-grader.js';
 
 function word(topicId = 11): PreparedWord {
   return {
@@ -71,34 +70,34 @@ function word(topicId = 11): PreparedWord {
 function fixture(t: TestContext, words = [word()], preparedCount = words.length) {
   const directory = mkdtempSync(join(tmpdir(), 'agent-study-'));
   const filename = join(directory, 'study.sqlite');
-  let profiles = openProfileRepository(filename);
+  let repositories = openRepositories(filename);
   const database = new DatabaseSync(filename);
-  profiles.selectBook(1, 77, '年金');
-  profiles.saveLearningRoute(
+  repositories.profiles.selectBook(1, 77, '年金');
+  repositories.profiles.saveLearningRoute(
     1,
     77,
     1,
     '路线',
     words.map((item) => item.topicId),
   );
-  const snapshot = profiles.find(1)!;
-  const preparing = profiles.sessions.start(1, snapshot)!;
+  const snapshot = repositories.profiles.find(1)!;
+  const preparing = repositories.sessions.start(1, snapshot)!;
 
   for (const item of words) {
-    profiles.saveWordDetails(1, snapshot, item.details);
-    profiles.saveWordAi(1, snapshot, item.topicId, item.aiContent);
+    repositories.words.saveWordDetails(1, snapshot, item.details);
+    repositories.words.saveWordAi(1, snapshot, item.topicId, item.aiContent);
   }
 
-  let session = profiles.sessions.ready(1, snapshot, preparing.id, words.slice(0, preparedCount));
+  let session = repositories.sessions.ready(1, snapshot, preparing.id, words.slice(0, preparedCount));
   const command = (extra: object) => ({
     sessionId: session.id,
     actionId: randomUUID(),
-    bookRevision: profiles.find(1)!.bookRevision,
+    bookRevision: repositories.profiles.find(1)!.bookRevision,
     expectedRevision: session.revision,
     ...extra,
   });
   const act = (extra: object) => {
-    session = profiles.sessions.action(1, command(extra) as StudyAction);
+    session = repositories.sessions.action(1, command(extra) as StudyAction);
 
     return session;
   };
@@ -110,8 +109,8 @@ function fixture(t: TestContext, words = [word()], preparedCount = words.length)
   };
   const grade = (grades = ['perfect', 'acceptable']) => {
     const input = command({ answers: { u1: 'She gets a pension.', u2: 'She receives two annuities.' } }) as GradeCommand;
-    const begin = profiles.sessions.beginGrade(1, input);
-    session = profiles.sessions.finishGrade(1, input, begin.session.revision, {
+    const begin = repositories.sessions.beginGrade(1, input);
+    session = repositories.sessions.finishGrade(1, input, begin.session.revision, {
       results: grades.map((grade, index) => ({
         collocationId: `u${index + 1}`,
         grade,
@@ -124,13 +123,13 @@ function fixture(t: TestContext, words = [word()], preparedCount = words.length)
   };
   t.after(() => {
     database.close();
-    profiles.close();
+    repositories.close();
     rmSync(directory, { recursive: true, force: true });
   });
 
   return {
-    get profiles() {
-      return profiles;
+    get repositories() {
+      return repositories;
     },
     database,
     get session() {
@@ -141,12 +140,12 @@ function fixture(t: TestContext, words = [word()], preparedCount = words.length)
     toTranslation,
     grade,
     restart() {
-      profiles.close();
-      profiles = openProfileRepository(filename);
-      session = profiles.sessions.current(1, 77)!;
+      repositories.close();
+      repositories = openRepositories(filename);
+      session = repositories.sessions.current(1, 77)!;
     },
     sync() {
-      session = profiles.sessions.current(1, 77)!;
+      session = repositories.sessions.current(1, 77)!;
     },
   };
 }
@@ -183,8 +182,8 @@ test('full word flow counts each wrong answer once and atomically completes with
   assert.equal(f.session.stage, 'spelling');
   const hint = f.act({ type: 'hint' }).spellingMask;
   const wrong = f.command({ type: 'spell', answer: 'wrong' }) as StudyAction;
-  f.profiles.sessions.action(1, wrong);
-  f.profiles.sessions.action(1, wrong);
+  f.repositories.sessions.action(1, wrong);
+  f.repositories.sessions.action(1, wrong);
   f.sync();
   assert.equal(f.session.spellingHint, false);
   assert.equal(f.session.spellingMask, hint);
@@ -192,21 +191,21 @@ test('full word flow counts each wrong answer once and atomically completes with
   assert.equal(f.database.prepare('SELECT error_count FROM user_agent_word_learning').get()?.error_count, 1);
   f.act({ type: 'spell', answer: ' ANNUITY ' });
   assert.equal(f.session.stage, 'translation');
-  assert.throws(() => f.profiles.sessions.beginGrade(1, f.command({ answers: { u1: 'Only one' } }) as GradeCommand), /全部/);
+  assert.throws(() => f.repositories.sessions.beginGrade(1, f.command({ answers: { u1: 'Only one' } }) as GradeCommand), /全部/);
   const grade = f.grade(['pattern_only', 'incorrect']);
   assert.equal(f.session.stage, 'feedback');
-  assert.equal(f.profiles.sessions.beginGrade(1, grade).replay, true);
+  assert.equal(f.repositories.sessions.beginGrade(1, grade).replay, true);
   assert.equal(f.database.prepare('SELECT error_count FROM user_agent_word_learning').get()?.error_count, 3);
   f.act({ type: 'next' });
   const order = f.session.listening?.options;
   f.act({ type: 'listen', topicId: 91 });
   assert.deepEqual(f.session.listening?.options, order);
-  assert.equal(f.profiles.learnedCount(1, 77), 0);
+  assert.equal(f.repositories.words.learnedCount(1, 77), 0);
   const correct = f.command({ type: 'listen', topicId: 11 }) as StudyAction;
-  const completed = f.profiles.sessions.action(1, correct);
+  const completed = f.repositories.sessions.action(1, correct);
   assert.equal(completed.status, 'completed');
-  f.profiles.sessions.action(1, correct);
-  assert.equal(f.profiles.learnedCount(1, 77), 1);
+  f.repositories.sessions.action(1, correct);
+  assert.equal(f.repositories.words.learnedCount(1, 77), 1);
   assert.deepEqual(
     { ...f.database.prepare('SELECT learning_count, error_count FROM user_agent_word_learning').get() },
     { learning_count: 1, error_count: 4 },
@@ -251,18 +250,18 @@ test('restores per-book progress, isolates accounts, rejects stale tabs and reta
   f.act({ type: 'next' });
   const old = f.command({ type: 'next' }) as StudyAction;
   f.act({ type: 'next' });
-  assert.throws(() => f.profiles.sessions.action(1, old), /其他页面/);
-  assert.throws(() => f.profiles.sessions.action(2, old), /不存在/);
-  f.profiles.savePlan(1, 0, 0);
-  f.profiles.selectBook(1, 88, '其他词书');
-  assert.throws(() => f.profiles.sessions.action(1, old), /词书/);
-  f.profiles.selectBook(1, 77, '原词书');
-  assert.equal(f.profiles.find(1)?.wordOrder, null);
-  assert.equal(f.profiles.sessions.start(1, f.profiles.find(1)!)?.id, f.session.id);
-  const snapshot = f.profiles.find(1)!;
+  assert.throws(() => f.repositories.sessions.action(1, old), /其他页面/);
+  assert.throws(() => f.repositories.sessions.action(2, old), /不存在/);
+  f.repositories.profiles.savePlan(1, 0, 0);
+  f.repositories.profiles.selectBook(1, 88, '其他词书');
+  assert.throws(() => f.repositories.sessions.action(1, old), /词书/);
+  f.repositories.profiles.selectBook(1, 77, '原词书');
+  assert.equal(f.repositories.profiles.find(1)?.wordOrder, null);
+  assert.equal(f.repositories.sessions.start(1, f.repositories.profiles.find(1)!)?.id, f.session.id);
+  const snapshot = f.repositories.profiles.find(1)!;
   const replacement = word();
   replacement.aiContent.commonMeanings[0]!.chinese = '缓存变化';
-  f.profiles.saveWordAi(1, snapshot, 11, replacement.aiContent);
+  f.repositories.words.saveWordAi(1, snapshot, 11, replacement.aiContent);
   f.restart();
   assert.equal(f.session.collocationIndex, 1);
   assert.equal(f.session.words[0]?.aiContent.commonMeanings[0]?.chinese, '年金');
@@ -272,12 +271,12 @@ test('restart and cancelled or malformed grading preserve drafts and never add e
   const f = fixture(t);
   f.toTranslation();
   const input = f.command({ answers: { u1: 'One answer.', u2: 'Second answer.' } }) as GradeCommand;
-  const begun = f.profiles.sessions.beginGrade(1, input);
-  assert.throws(() => f.profiles.sessions.finishGrade(1, input, begun.session.revision, { results: [] }), /格式/);
+  const begun = f.repositories.sessions.beginGrade(1, input);
+  assert.throws(() => f.repositories.sessions.finishGrade(1, input, begun.session.revision, { results: [] }), /格式/);
   f.restart();
   assert.equal(f.session.grading, false);
   assert.equal(f.session.translations.u1, 'One answer.');
-  assert.throws(() => f.profiles.sessions.beginGrade(1, input), /中断/);
+  assert.throws(() => f.repositories.sessions.beginGrade(1, input), /中断/);
   f.grade(['incorrect', 'acceptable']);
   assert.equal(f.database.prepare('SELECT error_count FROM user_agent_word_learning').get()?.error_count, 1);
 });
@@ -292,10 +291,10 @@ test('database failure rolls back answer state and counters together', (t) => {
     "CREATE TRIGGER fail_errors BEFORE UPDATE OF error_count ON user_agent_word_learning BEGIN SELECT RAISE(FAIL, 'write failure'); END;",
   );
   const command = f.command({ type: 'spell', answer: 'wrong' }) as StudyAction;
-  assert.throws(() => f.profiles.sessions.action(1, command), /write failure/);
-  assert.equal(f.profiles.sessions.current(1, 77)?.revision, revision);
+  assert.throws(() => f.repositories.sessions.action(1, command), /write failure/);
+  assert.equal(f.repositories.sessions.current(1, 77)?.revision, revision);
   f.database.exec('DROP TRIGGER fail_errors');
-  f.profiles.sessions.action(1, command);
+  f.repositories.sessions.action(1, command);
   assert.equal(f.database.prepare('SELECT error_count FROM user_agent_word_learning').get()?.error_count, 1);
 });
 
@@ -371,7 +370,7 @@ test('HTTP grading sends saved exercises and all answers once, streams feedback 
   });
   const helperUrl = await listen(helper);
   const modelUrl = await listen(model);
-  const agent = createAgentServer(helperUrl, f.profiles, {
+  const agent = createAgentServer(helperUrl, f.repositories, {
     translationGrader: createTranslationGrader({ baseURL: modelUrl.href, apiKey: 'fixture', model: 'fixture' }),
   });
   const url = await listen(agent);
@@ -408,7 +407,7 @@ test('HTTP timeout restores pending grading and rejects oversized and unauthenti
   f.toTranslation();
   const helper = createServer((_request, response) => response.end(JSON.stringify({ code: 200, data: { user: { id: 1 } } })));
   const helperUrl = await listen(helper);
-  const agent = createAgentServer(helperUrl, f.profiles, {
+  const agent = createAgentServer(helperUrl, f.repositories, {
     translationGrader: async (_word, _answers, signal) =>
       new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })),
     gradingTimeoutMs: 60,
@@ -433,7 +432,7 @@ test('HTTP timeout restores pending grading and rejects oversized and unauthenti
   const text = await (await request(JSON.stringify(command))).text();
   assert.match(text, /heartbeat/);
   assert.match(text, /504/);
-  assert.equal(f.profiles.sessions.current(1, 77)?.grading, false);
+  assert.equal(f.repositories.sessions.current(1, 77)?.grading, false);
   assert.equal(f.database.prepare('SELECT error_count FROM user_agent_word_learning').get()?.error_count, 0);
   f.sync();
   const abort = new AbortController();
@@ -447,12 +446,12 @@ test('HTTP timeout restores pending grading and rejects oversized and unauthenti
   abort.abort();
   await assert.rejects(reading);
 
-  for (let attempt = 0; attempt < 20 && f.profiles.sessions.current(1, 77)?.grading; attempt++) {
+  for (let attempt = 0; attempt < 20 && f.repositories.sessions.current(1, 77)?.grading; attempt++) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
 
-  assert.equal(f.profiles.sessions.current(1, 77)?.grading, false);
-  assert.equal(f.profiles.sessions.current(1, 77)?.translations.u1, 'Retained answer.');
+  assert.equal(f.repositories.sessions.current(1, 77)?.grading, false);
+  assert.equal(f.repositories.sessions.current(1, 77)?.translations.u1, 'Retained answer.');
   assert.equal(f.database.prepare('SELECT error_count FROM user_agent_word_learning').get()?.error_count, 0);
 });
 
@@ -484,12 +483,12 @@ test('next-word resources merge without invalidating an in-flight translation gr
   const f = fixture(t, [word(), word(12)], 1);
   f.toTranslation();
   const command = f.command({ answers: { u1: 'She gets a pension.', u2: 'She receives two annuities.' } }) as GradeCommand;
-  const begin = f.profiles.sessions.beginGrade(1, command);
-  const merged = f.profiles.sessions.savePreparedWord(1, f.profiles.find(1)!, f.session.id, word(12));
+  const begin = f.repositories.sessions.beginGrade(1, command);
+  const merged = f.repositories.sessions.savePreparedWord(1, f.repositories.profiles.find(1)!, f.session.id, word(12));
   assert.equal(merged.revision, begin.session.revision);
   assert.equal(merged.grading, true);
   assert.deepEqual(merged.translations, command.answers);
-  const finished = f.profiles.sessions.finishGrade(1, command, begin.session.revision, {
+  const finished = f.repositories.sessions.finishGrade(1, command, begin.session.revision, {
     results: [1, 2].map((index) => ({ collocationId: `u${index}`, grade: 'perfect', feedback: '正确', suggestedEn: 'A correct sentence.' })),
   });
   assert.equal(finished.stage, 'feedback');
@@ -504,7 +503,7 @@ test('next-word resources preserve saved drafts, masks, hints and the current ac
   f.act({ type: 'hint' });
   f.act({ type: 'save_draft', spelling: 'my draft', translations: {} });
   const before = f.session;
-  const merged = f.profiles.sessions.savePreparedWord(1, f.profiles.find(1)!, before.id, word(12));
+  const merged = f.repositories.sessions.savePreparedWord(1, f.repositories.profiles.find(1)!, before.id, word(12));
   assert.deepEqual({ ...merged, words: [] }, { ...before, words: [] });
   f.act({ type: 'spell', answer: 'annuity' });
   assert.equal(f.session.stage, 'spelling');
@@ -517,15 +516,15 @@ test('replaying a waiting transition remains valid after the current resources a
   f.grade();
   f.act({ type: 'next' });
   const command = f.command({ type: 'listen', topicId: 11 }) as StudyAction;
-  const waiting = f.profiles.sessions.action(1, command);
+  const waiting = f.repositories.sessions.action(1, command);
   assert.equal(waiting.status, 'preparing');
   assert.equal(waiting.currentIndex, 1);
-  const resumed = f.profiles.sessions.savePreparedWord(1, f.profiles.find(1)!, waiting.id, word(12));
+  const resumed = f.repositories.sessions.savePreparedWord(1, f.repositories.profiles.find(1)!, waiting.id, word(12));
   assert.equal(resumed.status, 'learning');
   assert.equal(resumed.revision, waiting.revision + 1);
-  const replay = f.profiles.sessions.action(1, command);
+  const replay = f.repositories.sessions.action(1, command);
   assert.equal(replay.status, 'preparing');
   assert.equal(replay.words.length, replay.currentIndex);
-  assert.equal(f.profiles.sessions.current(1, 77)?.status, 'learning');
-  assert.equal(f.profiles.learnedCount(1, 77), 1);
+  assert.equal(f.repositories.sessions.current(1, 77)?.status, 'learning');
+  assert.equal(f.repositories.words.learnedCount(1, 77), 1);
 });

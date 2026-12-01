@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "tsx watch src/server.ts --development",
     "check": "tsc --noEmit",
-    "build": "tsc",
+    "build": "node scripts/clean-dist.mjs && tsc",
     "test": "node --import tsx --test test/*.test.ts",
     "start": "node dist/server.js"
   },

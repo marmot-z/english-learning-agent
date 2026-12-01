@@ -1,6 +1,6 @@
 import { z } from 'zod';
-import { RequestError } from './request-error.js';
-import type { RouteResult } from './route-types.js';
+import { RequestError } from '../../shared/request-error.js';
+import type { RouteResult } from './types.js';
 
 const routeResult = z.strictObject({
   rationale: z.string().trim().min(1).transform((text) => {

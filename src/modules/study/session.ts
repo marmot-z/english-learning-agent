@@ -1,9 +1,9 @@
 import { randomInt } from 'node:crypto';
 import { z } from 'zod';
-import { RequestError } from './request-error.js';
-import { aiContentSchema, wordDetailsSchema } from './word-content.js';
-import type { PreparedWord } from './word-content.js';
-import { translationGradeSchema } from './translation-grader.js';
+import { RequestError } from '../../shared/request-error.js';
+import { aiContentSchema, wordDetailsSchema } from '../words/content.js';
+import type { PreparedWord } from '../words/content.js';
+import { translationGradeSchema } from './translation.js';
 
 export const sessionSchema = z.object({
   id: z.string(),

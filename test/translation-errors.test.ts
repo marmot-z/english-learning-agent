@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { normalizeTranslationErrorSpans, translationGradeSchema } from '../src/translation-grader.js';
+import { normalizeTranslationErrorSpans, translationGradeSchema } from '../src/modules/study/translation.js';
 
 test('translation error spans use the original whitespace and UTF-16 positions, including missing words', () => {
   const answer = ' 😀 She go home.';
