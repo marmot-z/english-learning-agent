@@ -535,7 +535,9 @@ export function createAgentServer(
         if (part === 'assessment') {
           profiles.summaries.finishAssessment(sessionId, started.attemptId, validateAssessmentContent(output));
         } else {
-          profiles.summaries.finishSuggestions(sessionId, started.attemptId, validateSuggestionsContent(output, started.summary));
+          profiles.summaries.finishSuggestions(
+            sessionId, started.attemptId, validateSuggestionsContent(output, started.summary, { requirePriority: true }),
+          );
         }
       } catch (error) {
         const reason = controller.signal.aborted ? controller.signal.reason : error;

@@ -21,6 +21,8 @@ import type {
   AssessmentContent, AssessmentHistoryItem, StudyAssessmentGenerator, StudySuggestionsGenerator,
   StudySummary, SuggestionsContent, SummaryGrade, SummaryPart,
 } from '../src/study-summary.js';
+import type { TranslationErrorSpan } from '../src/translation-grader.js';
+import { buildSummaryModelInput } from '../src/study-summary.js';
 
 const assessment: AssessmentContent = { score: 83, evaluation: '这次能主动改正翻译错误，继续留意动词形式会更稳。' };
 
@@ -70,13 +72,14 @@ function fixture(t: TestContext, wordCount = 1, audio = true) {
   const act = (value: object) => {
     session = profiles.sessions.action(1, actionSchema.parse(command(value)));
   };
-  const grade = (value: SummaryGrade = 'perfect', answer = 'She avoids drinking coffee.') => {
+  const grade = (value: SummaryGrade = 'perfect', answer = 'She avoids drinking coffee.', errorSpans?: TranslationErrorSpan[]) => {
     const input = gradeCommandSchema.parse(command({ answers: { u1: answer } }));
     const begun = profiles.sessions.beginGrade(1, input);
     session = profiles.sessions.finishGrade(1, input, begun.session.revision, {
       results: [{
         collocationId: 'u1', grade: value, feedback: value === 'perfect' ? '意思准确。' : '检查一般现在时的动词形式。',
         suggestedEn: 'She avoids drinking coffee.',
+        errorSpans,
       }],
     });
   };
@@ -128,6 +131,7 @@ function suggestions(summary: StudySummary): SuggestionsContent {
       .map((word) => ({ topicId: word.topicId, advice: '把 avoid 拆成 a + void，先记住 void 的字母顺序。' })),
     translationGroups: failures.length ? [{
       errorType: '动词形式', rule: '一般现在时中，主语为第三人称单数时检查动词词尾。',
+      priority: { level: 'basic', frequency: 'common' },
       evidenceIds: failures.map((item) => item.id), examples: [...examples.values()],
     }] : [],
   };
@@ -206,6 +210,37 @@ function completeWithErrors(f: ReturnType<typeof fixture>): void {
   f.act({ type: 'listen', topicId: 99 });
   f.act({ type: 'listen', topicId: 11 });
 }
+
+test('grading annotations survive receipts, retries, summary persistence and per-cause selection', (t) => {
+  const f = fixture(t);
+  f.toSpelling();
+  f.act({ type: 'spell', answer: 'avoid' });
+  const answer = ' She avoid coffee.';
+  const spans = [{ start: 5, end: 10, text: 'avoid' }, { start: 17, end: 17, text: '' }];
+  f.grade('incorrect', answer, [...spans, { start: 0, end: 2, text: 'bad' }]);
+  assert.deepEqual(f.session.grades[0]?.errorSpans, spans);
+  f.restart();
+  assert.deepEqual(f.session.grades[0]?.errorSpans, spans);
+  f.grade('perfect', 'She avoids coffee.');
+  f.act({ type: 'next' });
+  f.act({ type: 'listen', topicId: 11 });
+  const summary = f.summary();
+  const evidence = summary.evidence.find((item) => item.answer === answer);
+  assert.ok(evidence);
+  assert.deepEqual(evidence.errorSpans, spans);
+  assert.deepEqual(summary.words[0]?.translations[0]?.attempts[0]?.errorSpans, spans);
+  assert.deepEqual(buildSummaryModelInput(summary).translationErrors[0]?.errorSpans, spans);
+  const content = suggestions(summary);
+  const example = content.translationGroups[0]?.examples[0];
+  assert.ok(example);
+  example.errorSpanIndices = [1, 0, 1, 99];
+  assert.deepEqual(validateSuggestionsContent(content, summary).translationGroups[0]?.examples[0]?.errorSpanIndices, [0, 1]);
+  const started = f.profiles.summaries.begin(1, f.session.id, 'suggestions');
+  f.profiles.summaries.finishSuggestions(f.session.id, started.attemptId, content);
+  f.restart();
+  assert.deepEqual(f.summary().suggestions.translationGroups[0]?.examples[0]?.errorSpanIndices, [0, 1]);
+  assert.deepEqual(f.summary().evidence.find((item) => item.id === evidence.id)?.errorSpans, spans);
+});
 
 test('completion freezes all words, zero error counts, meanings and collocations before either AI request', (t) => {
   const f = fixture(t, 2);
@@ -295,7 +330,7 @@ test('record builder de-duplicates action IDs and preserves unknown counts for c
   assert.equal(damaged.metrics.spellingErrors, null);
 });
 
-test('suggestions enforce the spelling threshold, failed evidence coverage and per-type/per-question de-duplication', (t) => {
+test('suggestions enforce the spelling threshold, valid references and per-type/per-question de-duplication', (t) => {
   const f = fixture(t, 2);
   completeWithErrors(f);
   f.toSpelling();
@@ -336,8 +371,10 @@ test('suggestions enforce the spelling threshold, failed evidence coverage and p
   assert.throws(() => validateSuggestionsContent({
     ...valid, translationGroups: [{ ...group, evidenceIds: [...group.evidenceIds, acceptable.id] }],
   }, summary));
-  assert.throws(() => validateSuggestionsContent({
-    ...valid, translationGroups: [{ ...group, evidenceIds: group.evidenceIds.slice(0, 1), examples: group.examples.slice(0, 1) }],
+  const selectedExample = group.examples[0];
+  assert.ok(selectedExample);
+  assert.doesNotThrow(() => validateSuggestionsContent({
+    ...valid, translationGroups: [{ ...group, evidenceIds: [selectedExample.evidenceId], examples: [selectedExample] }],
   }, summary));
   assert.throws(() => validateSuggestionsContent({
     ...valid, translationGroups: [{ ...group, examples: group.examples.slice(0, 1) }],
@@ -347,6 +384,69 @@ test('suggestions enforce the spelling threshold, failed evidence coverage and p
       ...group, examples: group.evidenceIds.map((evidenceId) => ({ evidenceId, correctedEn: 'She avoids coffee.' })),
     }],
   }, summary));
+});
+
+test('translation suggestions prioritize basic and common knowledge, cap at five, and persist the selected subset', (t) => {
+  const f = fixture(t, 2);
+  completeWithErrors(f);
+  f.toSpelling();
+  f.act({ type: 'spell', answer: 'avoid' });
+  f.grade('incorrect', 'She avoid milk.');
+  f.act({ type: 'next' });
+  f.act({ type: 'listen', topicId: 12 });
+  const summary = f.summary();
+  const content = suggestions(summary);
+  const template = content.translationGroups[0];
+  const example = template?.examples[0];
+  assert.ok(template && example);
+  type Priority = NonNullable<SuggestionsContent['translationGroups'][number]['priority']>;
+  const group = (errorType: string, priority: Priority, multipleQuestions = false) => ({
+    ...template, errorType, priority,
+    evidenceIds: multipleQuestions ? template.evidenceIds : [example.evidenceId],
+    examples: multipleQuestions ? template.examples : [example],
+  });
+  content.translationGroups = [
+    group('高级常用', { level: 'advanced', frequency: 'common' }),
+    group('基础少见', { level: 'basic', frequency: 'rare' }),
+    group('中阶常用', { level: 'intermediate', frequency: 'common' }),
+    group('基础常用单题', { level: 'basic', frequency: 'common' }),
+    group('基础偶尔', { level: 'basic', frequency: 'occasional' }),
+    group('基础常用多题', { level: 'basic', frequency: 'common' }, true),
+    group('基础常用同级', { level: 'basic', frequency: 'common' }, true),
+  ];
+  const expected = ['基础常用多题', '基础常用同级', '基础常用单题', '基础偶尔', '基础少见'];
+  const selected = validateSuggestionsContent(content, summary);
+  assert.deepEqual(selected.translationGroups.map((item) => item.errorType), expected);
+  assert.equal(content.translationGroups.length, 7);
+  const started = f.profiles.summaries.begin(1, f.session.id, 'suggestions');
+  f.profiles.summaries.finishSuggestions(f.session.id, started.attemptId, content);
+  f.restart();
+  assert.deepEqual(f.summary().suggestions.translationGroups.map((item) => item.errorType), expected);
+  assert.deepEqual(f.summary().metrics, summary.metrics);
+  assert.deepEqual(f.summary().evidence, summary.evidence);
+  const missingPriority = { ...content, translationGroups: [{ ...template, priority: undefined }] };
+  assert.throws(() => validateSuggestionsContent(missingPriority, summary, { requirePriority: true }), /复习优先级/);
+  assert.doesNotThrow(() => validateSuggestionsContent(missingPriority, summary));
+  assert.throws(() => validateSuggestionsContent({
+    ...content, translationGroups: [{ ...template, priority: { level: 'unknown', frequency: 'common' } }],
+  }, summary));
+});
+
+test('old saved reports with more than five groups remain readable without rewriting their content', (t) => {
+  const f = fixture(t);
+  completeWithErrors(f);
+  const summary = f.summary();
+  const content = suggestions(summary);
+  const template = content.translationGroups[0];
+  assert.ok(template);
+  content.translationGroups = Array.from({ length: 7 }, (_item, index) => ({ ...template, priority: undefined, errorType: `旧分类${index}` }));
+  summary.suggestions = { ...content, status: 'ready', error: null };
+  f.database.prepare("UPDATE user_agent_learning_record SET summary_content = ?, suggestions_status = 'ready' WHERE session_id = ?")
+    .run(JSON.stringify(summary), f.session.id);
+  f.restart();
+  assert.deepEqual(f.summary().suggestions.translationGroups.map((item) => item.errorType), ['旧分类0', '旧分类1', '旧分类2', '旧分类3', '旧分类4']);
+  assert.equal(f.database.prepare("SELECT json_array_length(summary_content, '$.suggestions.translationGroups') AS count FROM user_agent_learning_record")
+    .get()?.count, 7);
 });
 
 test('assessment validates the AI score/evaluation pair without substituting a deterministic score', () => {
@@ -631,6 +731,12 @@ test('both model requests include all words and failed translations with prompts
   const suggestionsInput = captured[1]?.messages[1]?.content ?? '';
   assert.match(assessmentInput, /上次需要留意动词形式/);
   assert.doesNotMatch(suggestionsInput, /上次需要留意动词形式/);
+  const instructions = captured[1]?.messages[0]?.content ?? '';
+  assert.match(instructions, /最多5个/);
+  assert.match(instructions, /不要求覆盖全部错误/);
+  assert.match(instructions, /基础程度.*日常使用频率/);
+  assert.match(instructions, /priority/);
+  assert.doesNotMatch(instructions, /每条错误证据至少属于一组/);
 });
 
 test('a request still authenticating when the server closes never starts either model afterward', async (t) => {

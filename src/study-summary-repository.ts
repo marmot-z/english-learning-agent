@@ -90,7 +90,8 @@ export function createStudySummaryRepository(database: DatabaseSync) {
 
     if (summary.suggestions.status === 'ready') {
       try {
-        validateSuggestionsContent(summary.suggestions, summary);
+        const suggestions = validateSuggestionsContent(summary.suggestions, summary);
+        summary.suggestions = { ...summary.suggestions, ...suggestions };
       } catch {
         throw new RequestError(500, '已保存的学习建议暂时无法读取');
       }
@@ -120,7 +121,7 @@ export function createStudySummaryRepository(database: DatabaseSync) {
         .run(assessment.score, assessment.evaluation, JSON.stringify(section), updatedAt, sessionId, attemptId);
       changed = result.changes === 1;
     } else {
-      const section = { status: 'ready', ...validateSuggestionsContent(content, summary), error: null };
+      const section = { status: 'ready', ...validateSuggestionsContent(content, summary, { requirePriority: true }), error: null };
       const result = database.prepare(`UPDATE user_agent_learning_record SET suggestions_status = 'ready', suggestions_error = NULL,
         suggestions_attempt_id = NULL, summary_content = json_set(summary_content, '$.suggestions', json(?)), updated_at = ?
         WHERE session_id = ? AND suggestions_status = 'generating' AND suggestions_attempt_id = ?`)

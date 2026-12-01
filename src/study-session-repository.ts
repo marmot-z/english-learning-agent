@@ -5,7 +5,7 @@ import { RequestError } from './request-error.js';
 import { applyStudyAction, currentWord, initializeWord, sessionSchema, validateAnswers } from './study-session.js';
 import type { GradeCommand, StudyAction, StudySession } from './study-session.js';
 import type { PreparedWord } from './word-content.js';
-import { translationGradesSchema } from './translation-grader.js';
+import { normalizeTranslationErrorSpans, translationGradesSchema } from './translation-grader.js';
 
 export function createStudySessionRepository(
   database: DatabaseSync,
@@ -385,7 +385,11 @@ export function createStudySessionRepository(
         }
 
         session.grades = word.aiContent.exercises.flatMap((exercise) =>
-          parsed.data.results.filter((item) => item.collocationId === exercise.collocationId),
+          parsed.data.results.filter((item) => item.collocationId === exercise.collocationId).map((item) => ({
+            ...item,
+            errorSpans: item.grade === 'perfect' ? [] :
+              normalizeTranslationErrorSpans(session.translations[item.collocationId] ?? '', item.errorSpans),
+          })),
         );
         addErrors(
           userId,

@@ -356,6 +356,8 @@ test('HTTP grading sends saved exercises and all answers once, streams feedback 
     inputs.push(JSON.parse(body.messages[1].content));
     assert.match(body.messages[0].content, /同义表达/);
     assert.match(body.messages[0].content, /不要求使用目标词/);
+    assert.match(body.messages[0].content, /errorSpans/);
+    assert.match(body.messages[0].content, /UTF-16/);
     const results = ['perfect', 'acceptable'].map((grade, index) => ({
       collocationId: `u${index + 1}`,
       grade,
