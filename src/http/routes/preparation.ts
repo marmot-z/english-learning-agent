@@ -2,9 +2,13 @@ import { z } from 'zod';
 import type { PreparationService } from '../../modules/words/service.js';
 import { RequestError } from '../../shared/request-error.js';
 import { streamEvents } from '../sse.js';
-import { routeBody } from './learning-route.js';
 import { profilePath } from './types.js';
 import type { HttpRoute } from './types.js';
+
+const preparationBody = z.strictObject({
+  bookId: z.number().int().positive(),
+  bookRevision: z.number().int().nonnegative(),
+});
 
 const prepareWordBody = z.strictObject({
   sessionId: z.string().uuid(),
@@ -18,7 +22,7 @@ export function preparationRoutes(service: PreparationService, heartbeatMs?: num
     matches: (path) => path === (single ? `${profilePath}/study-session/prepare-word` : `${profilePath}/prepare-words`),
     body: {},
     prepare: ({ response, body }) => {
-      const input = single ? prepareWordBody.safeParse(body) : routeBody.safeParse(body);
+      const input = single ? prepareWordBody.safeParse(body) : preparationBody.safeParse(body);
 
       if (!input.success) {
         throw new RequestError(400, '词书、选书版本或每日计划格式无效');

@@ -15,7 +15,7 @@ export function createPreparationService(
   repositories: Repositories, helper: HelperClient, tasks: LearningTasks,
   generateWords: WordGenerator, options: { preparationTimeoutMs?: number },
 ) {
-  const { activeRoutes, activePreparations, assertPreparationAvailable } = tasks;
+  const { activePreparations, assertPreparationAvailable } = tasks;
 
   async function sharedWordPreparation(
     signal: AbortSignal,
@@ -105,17 +105,13 @@ export function createPreparationService(
     if (
       !profile ||
       profile.bookRevision !== input.bookRevision ||
-      (!isSingle && (profile.bookId !== input.bookId || (!profile.wordOrder?.length && !repositories.sessions.active(userId, input.bookId))))
+      (!isSingle && profile.bookId !== input.bookId)
     ) {
-      throw new RequestError(409, '词书已变化或学习路线尚未生成，请重新加载');
-    }
-
-    if (activeRoutes.get(userId) && !activeRoutes.get(userId)?.controller.signal.aborted) {
-      throw new RequestError(409, '学习路线正在准备中，请稍后重试');
+      throw new RequestError(409, '词书已变化，请重新加载');
     }
 
     const session = isSingle ? repositories.sessions.preparationTarget(userId, input.bookRevision, input.sessionId, input.topicId)
-      : repositories.sessions.start(userId, profile);
+      : repositories.sessions.active(userId, profile.bookId);
     const topicId = isSingle ? input.topicId : session?.topicIds[session.currentIndex];
 
     if (isSingle && session?.bookId !== profile.bookId) {

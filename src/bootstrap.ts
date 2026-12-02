@@ -3,6 +3,7 @@ import { openDatabase } from './infrastructure/database/connection.js';
 import { migrateDatabase } from './infrastructure/database/migrations.js';
 import { createHelperClient } from './infrastructure/helper/client.js';
 import { createProfileRepository } from './modules/profile/repository.js';
+import { createBookRepository } from './modules/learning-route/repository.js';
 import { createWordRepository } from './modules/words/repository.js';
 import { createStudySessionRepository } from './modules/study/repository.js';
 import { createStudySummaryRepository } from './modules/summary/repository.js';
@@ -29,6 +30,7 @@ import { studyRoutes } from './http/routes/study.js';
 import { summaryRoutes } from './http/routes/summary.js';
 
 export interface AgentServerOptions {
+  internalApiKey?: string;
   routePlanner?: RoutePlanner;
   routeTimeoutMs?: number;
   heartbeatMs?: number;
@@ -46,6 +48,7 @@ export function openRepositories(filename: string): Repositories {
 
   try {
     migrateDatabase(database);
+    const books = createBookRepository(database);
     const profiles = createProfileRepository(database);
     const words = createWordRepository(database, profiles.assertBook);
     const summaries = createStudySummaryRepository(database);
@@ -53,7 +56,7 @@ export function openRepositories(filename: string): Repositories {
     summaries.recoverInterrupted();
     sessions.recoverInterrupted();
 
-    return { profiles, words, sessions, summaries, close: () => database.close() };
+    return { books, profiles, words, sessions, summaries, close: () => database.close() };
   } catch (error) {
     database.close();
     throw error;
@@ -64,7 +67,7 @@ export function createAgentServer(helperBaseUrl: URL, repositories: Repositories
   const helper = createHelperClient(helperBaseUrl);
   const tasks = createLearningTasks();
   const profiles = createProfileService(repositories, helper, tasks);
-  const routes = createRouteService(repositories, helper, tasks, options.routePlanner ?? createRoutePlanner(), profiles, options);
+  const routes = createRouteService(repositories, helper, options.routePlanner ?? createRoutePlanner(), options);
   const preparation = createPreparationService(repositories, helper, tasks, options.wordGenerator ?? createWordGenerator(), options);
   const study = createStudyService(repositories, tasks, options.translationGrader ?? createTranslationGrader(), options);
   const summaries = createSummaryService(
@@ -73,13 +76,14 @@ export function createAgentServer(helperBaseUrl: URL, repositories: Repositories
   );
   const server = createHttpApp([
     ...profileRoutes(profiles),
-    ...learningRouteRoutes(routes, options.heartbeatMs),
+    ...learningRouteRoutes(routes, options.internalApiKey),
     ...preparationRoutes(preparation, options.heartbeatMs),
     ...studyRoutes(study, options.heartbeatMs),
     ...summaryRoutes(summaries, options.heartbeatMs),
   ], helper.getUserId);
   const originalClose = server.close.bind(server);
   server.close = (callback) => {
+    routes.close();
     summaries.close();
 
     return originalClose(callback);

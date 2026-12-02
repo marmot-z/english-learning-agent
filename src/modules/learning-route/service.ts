@@ -1,106 +1,64 @@
 import type { HelperClient } from '../../infrastructure/helper/client.js';
 import type { Repositories } from '../repositories.js';
 import { createTaskScope } from '../learning-tasks.js';
-import type { LearningTasks } from '../learning-tasks.js';
-import type { ProfileService, ProfileData } from '../profile/service.js';
 import { RequestError } from '../../shared/request-error.js';
 import { validateRoute } from './output.js';
-import type { RoutePlanner, RouteUpdate } from './types.js';
-
-export type RouteEvent = RouteUpdate | { type: 'done'; profile: ProfileData };
+import type { RoutePlanner, RouteResult } from './types.js';
 
 export function createRouteService(
-  repositories: Repositories, helper: HelperClient, tasks: LearningTasks,
-  planner: RoutePlanner, profileService: ProfileService, options: { routeTimeoutMs?: number },
+  repositories: Repositories, helper: HelperClient, planner: RoutePlanner, options: { routeTimeoutMs?: number },
 ) {
-  const { activeRoutes, activePreparations } = tasks;
+  const activeBooks = new Map<number, AbortController>();
 
-  function open(userId: number, token: string, input: { bookId: number; bookRevision: number }) {
-    const profile = repositories.profiles.find(userId);
+  return {
+    async plan(token: string, bookId: number, signal: AbortSignal): Promise<RouteResult> {
+      signal.throwIfAborted();
 
-    if (!profile || profile.bookId !== input.bookId || profile.bookRevision !== input.bookRevision) {
-      throw new RequestError(409, '词书已更换，请为当前词书重新规划');
-    }
+      if (activeBooks.has(bookId)) {
+        throw new RequestError(409, '该词书正在规划中，请勿重复提交');
+      }
 
-    const previous = activeRoutes.get(userId);
+      const scope = createTaskScope(signal, options.routeTimeoutMs ?? 1_800_000, '词书学习路线规划超时，请重试');
+      const { controller } = scope;
+      activeBooks.set(bookId, controller);
 
-    if (
-      (previous && !previous.controller.signal.aborted) ||
-      (activePreparations.get(userId) && !activePreparations.get(userId)?.controller.signal.aborted)
-    ) {
-      throw new RequestError(409, '学习路线或单词正在准备中，请勿重复提交');
-    }
+      try {
+        const book = await helper.getBook(token, bookId, controller.signal);
+        controller.signal.throwIfAborted();
 
-    return {
-      async run(signal: AbortSignal, onUpdate: (event: RouteEvent) => void): Promise<void> {
-        const scope = createTaskScope(signal, options.routeTimeoutMs ?? 600_000, '学习路线规划超时，请重试');
-        const { controller } = scope;
-        activeRoutes.set(userId, { revision: input.bookRevision, controller });
-
-        try {
-          onUpdate({
-            type: 'progress',
-            stage: 'loading_words',
-            completed: 0,
-            total: 0,
-          });
-          const book = await helper.getBook(token, input.bookId, controller.signal);
-          controller.signal.throwIfAborted();
-
-          if (!book) {
-            throw new RequestError(404, '该词书已不在目录中，请重新选择');
-          }
-
-          const words = await helper.getWords(token, input.bookId, controller.signal, (completed, total) => {
-            onUpdate({
-              type: 'progress',
-              stage: 'loading_words',
-              completed,
-              total,
-            });
-          });
-          controller.signal.throwIfAborted();
-
-          onUpdate({
-            type: 'progress',
-            stage: 'planning',
-            completed: 0,
-            total: words.length,
-          });
-          const result = validateRoute(
-            await planner({
-              bookIntroduction: `${book.name}\n${profile.bookIntroduction || '词书目录未提供简介。'}`,
-              words,
-              signal: controller.signal,
-              onUpdate,
-            }),
-            words.map((word) => word.topicId),
-          );
-          controller.signal.throwIfAborted();
-
-          onUpdate({
-            type: 'progress',
-            stage: 'saving',
-            completed: words.length,
-            total: words.length,
-          });
-          const updated = repositories.profiles.saveLearningRoute(userId, input.bookId, input.bookRevision, result.rationale, result.topicIds);
-          onUpdate({ type: 'done', profile: profileService.format(userId, updated, book) });
-        } catch (error) {
-          const reason = controller.signal.aborted ? controller.signal.reason : error;
-
-          throw reason instanceof RequestError ? reason : new RequestError(500, '学习路线保存或生成失败，请重试');
-        } finally {
-          scope.dispose();
-          if (activeRoutes.get(userId)?.controller === controller) {
-            activeRoutes.delete(userId);
-          }
+        if (!book) {
+          throw new RequestError(404, '该词书已不在目录中');
         }
-      },
-    };
-  }
 
-  return { open };
+        const words = await helper.getWords(token, bookId, controller.signal, () => {});
+        controller.signal.throwIfAborted();
+        const introduction = book.desc?.trim() ?? '';
+        const result = validateRoute(await planner({
+          bookName: book.name,
+          bookIntroduction: introduction || '词书目录未提供简介。',
+          words,
+          signal: controller.signal,
+        }), words.map((word) => word.topicId));
+        controller.signal.throwIfAborted();
+        repositories.books.save({ bookId, name: book.name, introduction }, result);
+
+        return result;
+      } catch (error) {
+        const reason = controller.signal.aborted ? controller.signal.reason : error;
+
+        throw reason instanceof RequestError ? reason : new RequestError(500, '词书学习路线保存或生成失败，请重试', { cause: reason });
+      } finally {
+        scope.dispose();
+        activeBooks.delete(bookId);
+      }
+    },
+
+    close(): void {
+      for (const controller of activeBooks.values()) {
+        controller.abort(new RequestError(503, '服务正在关闭，请稍后重试'));
+      }
+    },
+  };
 }
 
 export type RouteService = ReturnType<typeof createRouteService>;

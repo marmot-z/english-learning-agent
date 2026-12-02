@@ -1,7 +1,7 @@
 export interface RouteWord {
   topicId: number;
   word: string;
-  meanCn: string;
+  means: string;
 }
 
 export interface RouteResult {
@@ -9,13 +9,9 @@ export interface RouteResult {
   topicIds: number[];
 }
 
-export type RouteUpdate =
-  | { type: 'progress'; stage: 'loading_words' | 'planning' | 'ordering' | 'saving'; completed: number; total: number }
-  | { type: 'rationale_delta'; text: string };
-
 export type RoutePlanner = (input: {
+  bookName: string;
   bookIntroduction: string;
   words: RouteWord[];
   signal: AbortSignal;
-  onUpdate: (event: RouteUpdate) => void;
 }) => Promise<RouteResult>;

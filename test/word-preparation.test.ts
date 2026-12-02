@@ -54,7 +54,7 @@ async function fixture(t: TestContext, timeout = 2000) {
   const repositories = openRepositories(filename);
   const database = new DatabaseSync(filename);
   repositories.profiles.selectBook(1, 77, '简介');
-  repositories.profiles.saveLearningRoute(1, 77, 1, '顺序', [4, 2, 3, 1, 5, 6]);
+  repositories.books.save({ bookId: 77, name: '词书77', introduction: '简介' }, { rationale: '顺序', topicIds: [4, 2, 3, 1, 5, 6] });
   repositories.profiles.savePlan(1, 4, 5);
   const events = new EventEmitter();
   const state = {
@@ -71,6 +71,7 @@ async function fixture(t: TestContext, timeout = 2000) {
     duplicateIds: new Set<number>(),
     authCode: 200,
     roadmapOptions: {} as Record<number, number[]>,
+    roadmapIds: [1, 2, 3, 4, 5, 6],
     absentOptions: new Set<number>(),
   };
   const helper = createServer(async (request, response) => {
@@ -94,7 +95,7 @@ async function fixture(t: TestContext, timeout = 2000) {
       data = { books_info: [77, 88].map((id) => ({ id, name: `词书${id}`, total_words_count: 6 })) };
     } else if (url.pathname === '/roadmap') {
       assert.equal(url.searchParams.get('bookId'), '77');
-      data = [1, 2, 3, 4, 5, 6]
+      data = state.roadmapIds
         .filter((id) => !state.missingKeys.has(id))
         .map((id) => ({
           topic_id: id,
@@ -445,16 +446,16 @@ test('duplicate next-word requests share one job and do not prepare further word
   assert.deepEqual(f.state.detailCalls, [4, 2]);
 });
 
-test('freezes batch changes, excludes route generation while preparing and resumes after a book switch', async (t) => {
+test('freezes batch changes across shared route updates and resumes after a book switch', async (t) => {
   const f = await fixture(t);
   f.state.modelMode = 'hold';
   const started = once(f.events, 'model_started');
   const response = await f.prepare();
   await started;
   const reading = response.text();
-  assert.equal((await f.request('/learning-route', { bookId: 77, bookRevision: 1 })).status, 409);
+  assert.equal((await f.request('/learning-route', { bookId: 77, bookRevision: 1 })).status, 404);
   assert.equal((await f.request('/plan', { dailyNew: 2, dailyReview: 5 })).status, 200);
-  f.repositories.profiles.saveLearningRoute(1, 77, 1, '新顺序', [1, 2, 3, 4]);
+  f.repositories.books.save({ bookId: 77, name: '词书77', introduction: '简介' }, { rationale: '新顺序', topicIds: [1, 2, 3, 4] });
   assert.deepEqual(f.repositories.sessions.active(1, 77)?.topicIds, [4, 2, 3, 1]);
   const snapshot = f.repositories.profiles.find(1)!;
   await f.request('/book', { bookId: 88 });
@@ -507,7 +508,11 @@ test('validates plans, ownership, session identity, topic window and book versio
   assert.equal((await f.request('/study-session/prepare-word', { sessionId: randomUUID(), bookRevision: 1, topicId: 2 })).status, 404);
   assert.equal((await f.request('/study-session/prepare-word', { sessionId: session.id, bookRevision: 1, topicId: 2, userId: 1 })).status, 400);
   assert.equal((await f.prepare(undefined, { bookId: 77, bookRevision: 1, topicIds: [1] })).status, 400);
-  assert.equal((await f.prepare(undefined, undefined, 'user-b')).status, 409);
+  const other = await f.prepare(undefined, undefined, 'user-b');
+  assert.equal(other.status, 200);
+  const otherResult = frames(await other.text()).at(-1);
+  assert.equal(otherResult?.readyToStudy, true);
+  assert.notEqual(otherResult?.sessionId, session.id);
   assert.equal((await f.request('/plan', { dailyNew: 12, dailyReview: 0 })).status, 200);
   assert.equal((await f.request('/book', { bookId: 88 })).status, 200);
   assert.equal(f.repositories.profiles.find(1)?.dailyNew, 12);
@@ -579,4 +584,35 @@ test('option resources retry only missing distractors and never create learning 
   assert.deepEqual(details.options.map((item) => item.topicId), [91]);
   assert.deepEqual(details.unavailableOptionIds, [92]);
   assert.equal(f.database.prepare('SELECT count(*) AS n FROM user_agent_word_learning WHERE topic_id >= 91').get()?.n, 0);
+});
+
+test('unplanned books learn in original roadmap order with stable deduplication and learned-word filtering', async (t) => {
+  const f = await fixture(t);
+  f.database.prepare('DELETE FROM agent_book WHERE book_id = 77').run();
+  f.state.roadmapIds = [3, 1, 3, 2, 6, 4, 5];
+  f.seed(1, 77, 2, 1);
+  f.seed(2, 77, 3, 1);
+  f.seed(1, 88, 1, 1);
+  const result = frames(await (await f.prepare()).text());
+  assert.deepEqual(result[0]?.topicIds, [3, 1, 6, 4]);
+  assert.equal(result.at(-1)?.readyToStudy, true);
+  assert.deepEqual(f.state.detailCalls, [3]);
+  assert.equal(f.repositories.profiles.find(1)?.wordOrder, null);
+  assert.equal(f.repositories.books.find(77), null);
+});
+
+test('shared route updates preserve an active batch and apply to the next batch', async (t) => {
+  const f = await fixture(t);
+  f.repositories.profiles.savePlan(1, 1, 5);
+  const first = frames(await (await f.prepare()).text());
+  assert.deepEqual(first[0]?.topicIds, [4]);
+  f.repositories.books.save({ bookId: 77, name: '词书77', introduction: '简介' }, { rationale: '新路线', topicIds: [6, 5, 4, 3, 2, 1] });
+  const resumed = frames(await (await f.prepare()).text());
+  assert.deepEqual(resumed[0]?.topicIds, [4]);
+  assert.equal(resumed.at(-1)?.sessionId, first.at(-1)?.sessionId);
+  assert.equal(finishCurrent(f).status, 'completed');
+  const next = frames(await (await f.prepare()).text());
+  assert.deepEqual(next[0]?.topicIds, [6]);
+  assert.notEqual(next.at(-1)?.sessionId, first.at(-1)?.sessionId);
+  assert.equal(next.at(-1)?.readyToStudy, true);
 });

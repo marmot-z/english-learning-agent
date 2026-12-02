@@ -145,7 +145,17 @@ export async function prepareWords(
   const { userId, snapshot, repositories, signal, onUpdate } = input;
   signal.throwIfAborted();
   repositories.profiles.assertBook(userId, snapshot.bookId, snapshot.bookRevision);
-  const session = repositories.sessions.start(userId, snapshot);
+  let selection = snapshot;
+
+  if (!repositories.sessions.active(userId, snapshot.bookId) && !snapshot.wordOrder?.length && snapshot.dailyNew > 0) {
+    const roadmap = await input.helper.getRoadmap(input.token, snapshot.bookId, signal);
+    signal.throwIfAborted();
+    repositories.profiles.assertBook(userId, snapshot.bookId, snapshot.bookRevision);
+    const latestOrder = repositories.profiles.find(userId)?.wordOrder;
+    selection = { ...snapshot, wordOrder: latestOrder ?? [...new Set(roadmap.map((word) => word.topic_id))] };
+  }
+
+  const session = repositories.sessions.start(userId, selection);
   const topicIds = session?.topicIds ?? [];
   const sessionId = session?.id ?? null;
   onUpdate({ type: 'selected', topicIds });

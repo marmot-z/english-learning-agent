@@ -22,15 +22,7 @@ async function listen(server: Server) {
   return new URL(`http://127.0.0.1:${address.port}/`);
 }
 
-function events(text: string) {
-  return text.split('\n\n').flatMap((frame) => {
-    const data = frame.split('\n').find((line) => line.startsWith('data: '));
-
-    return data ? [JSON.parse(data.slice(6))] : [];
-  });
-}
-
-async function fixture(t: TestContext, count = 6, options: { planner?: RoutePlanner; timeout?: number; legacyLimit?: boolean } = {}) {
+async function fixture(t: TestContext, count = 6, options: { planner?: RoutePlanner; timeout?: number; legacyLimit?: boolean; key?: string } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'agent-route-'));
   const filename = join(directory, 'profile.sqlite');
   const repositories = openRepositories(filename);
@@ -43,6 +35,8 @@ async function fixture(t: TestContext, count = 6, options: { planner?: RoutePlan
   }));
   const state = {
     modelCalls: 0,
+    helperRequests: [] as string[],
+    emptyRoadmap: false,
     requests: [] as any[],
     mode: 'success',
     missing: new Set<number>(),
@@ -60,6 +54,7 @@ async function fixture(t: TestContext, count = 6, options: { planner?: RoutePlan
     total_words_count: count,
   });
   const helper = createServer(async (request, response) => {
+    state.helperRequests.push(request.url ?? '');
     const token = request.headers.access_token;
     response.setHeader('Content-Type', 'application/json');
 
@@ -76,7 +71,7 @@ async function fixture(t: TestContext, count = 6, options: { planner?: RoutePlan
     } else if (request.url === '/booksInfo') {
       data = { books_info: [book(77), book(88)] };
     } else if (request.url?.startsWith('/roadmap?bookId=')) {
-      data = [...keys, keys[0]];
+      data = state.emptyRoadmap ? [] : [...keys, keys[0]];
     } else if (request.url === '/wordListWordMetaV2' && request.method === 'POST') {
       const chunks: Buffer[] = [];
 
@@ -160,25 +155,41 @@ async function fixture(t: TestContext, count = 6, options: { planner?: RoutePlan
       return;
     }
 
-    const words = JSON.parse(body.messages[1].content).words;
-    const ids = words.map((word: { topicId: number }) => word.topicId).reverse();
+    const input = JSON.parse(body.messages[1].content);
+    const ids = input.words.map((word: { topicId: number }) => word.topicId).reverse();
+    let result: unknown;
 
-    if (state.mode === 'duplicate') {
-      ids[0] = ids[1];
+    if ('bookName' in input) {
+      result = {
+        rationale: state.mode === 'empty' ? '' : state.mode === 'long_summary' ? '😀'.repeat(110) : '先学核心表达，再按场景展开，由简到难。',
+        categories: state.mode === 'bad_outline' ? [] : [
+          { name: '核心', description: '基础表达', orderingRule: '由简到难' },
+          { name: '场景', description: '日常场景', orderingRule: '实用优先' },
+        ],
+      };
+    } else if ('category' in input) {
+      const half = Math.ceil(ids.length / 2);
+      let selected = input.category.name === '核心' ? ids.slice(0, half) : ids.slice(half);
+
+      if (['missing', 'repair_missing', 'repair_duplicate', 'repair_extra', 'overlap'].includes(state.mode)) {
+        selected = selected.filter((id: number) => id > 10002);
+      }
+
+      if (state.mode === 'overlap' && input.category.name === '场景') {
+        selected.unshift(ids[0]);
+      }
+
+      if (state.mode === 'extra') selected.push(999999);
+      if (state.mode === 'invalid_id') selected.push('10001');
+      result = { topicIds: selected };
+    } else {
+      if (state.mode === 'repair_missing') ids.pop();
+      if (state.mode === 'repair_duplicate') ids[0] = ids[1];
+      if (state.mode === 'repair_extra') ids.push(10006);
+      result = { topicIds: ids };
     }
 
-    if (state.mode === 'missing') {
-      ids.pop();
-    }
-
-    if (state.mode === 'extra') {
-      ids.push(999999);
-    }
-
-    let content = JSON.stringify({
-      rationale: state.mode === 'empty' ? '' : '先学基础词，再按“场景”串联。\n易混词错开 😀',
-      topicIds: ids,
-    });
+    let content = JSON.stringify(result);
 
     if (state.mode === 'json') {
       content = content.slice(0, -1);
@@ -203,7 +214,7 @@ async function fixture(t: TestContext, count = 6, options: { planner?: RoutePlan
   const agent = createAgentServer(helperUrl, repositories, {
     routePlanner: planner,
     routeTimeoutMs: options.timeout,
-    heartbeatMs: 20,
+    internalApiKey: options.key ?? 'internal-test-key',
   });
   const agentUrl = await listen(agent);
   t.after(async () => {
@@ -226,299 +237,269 @@ async function fixture(t: TestContext, count = 6, options: { planner?: RoutePlan
 
     return (await response.json()).data;
   };
-  const generate = (revision = 1, controller?: AbortController, token = 'user-a') =>
-    fetch(new URL('api/learning-agent/profile/learning-route', agentUrl), {
+  const generate = (bookId = 77, input: { token?: string; key?: string; signal?: AbortSignal } = {}) =>
+    fetch(new URL(`api/learning-agent/internal/books/${bookId}/learning-route`, agentUrl), {
       method: 'POST',
-      headers: { access_token: token, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ bookId: 77, bookRevision: revision }),
-      signal: controller?.signal,
+      headers: { access_token: input.token ?? 'user-a', 'x-learning-agent-key': input.key ?? 'internal-test-key' },
+      signal: input.signal,
     });
 
-  await select();
-
-  return {
-    repositories,
-    database,
-    keys,
-    state,
-    signal,
-    select,
-    generate,
-    agentUrl,
-  };
+  return { repositories, database, keys, state, signal, select, generate, agentUrl };
 }
 
-test('application instances isolate route tasks and book-switch cancellation for the same user', async (t) => {
-  let release = () => {};
-  const waiting = new Promise<void>((resolve) => { release = resolve; });
-  t.after(() => release());
-  const first = await fixture(t, 3, {
-    planner: async ({ words }) => {
-      await waiting;
-
-      return { rationale: '第一实例路线', topicIds: words.map((word) => word.topicId) };
-    },
-  });
-  const second = await fixture(t, 3);
-  const pending = await first.generate();
-  const independent = await second.generate();
-  assert.equal(independent.status, 200);
-  assert.equal(events(await independent.text()).at(-1)?.type, 'done');
-  const independentOrder = second.repositories.profiles.find(1)?.wordOrder;
-  assert.equal(independentOrder?.length, 3);
-  assert.equal((await first.generate()).status, 409);
-  await first.select(88);
-  release();
-  assert.equal(events(await pending.text()).at(-1)?.code, 409);
-  assert.equal(first.repositories.profiles.find(1)?.wordOrder, null);
-  assert.equal(second.repositories.profiles.find(1)?.bookId, 77);
-  assert.deepEqual(second.repositories.profiles.find(1)?.wordOrder, independentOrder);
-});
-
-test('4000 words load metadata serially, use one AI request and persist the exact full order', async (t) => {
+test('4000 words load metadata serially and run outline then ordered categories with full means', async (t) => {
   const f = await fixture(t, 4000);
   f.state.firstMissing.add(10001);
   const response = await f.generate();
-  assert.equal(response.headers.get('x-accel-buffering'), 'no');
-  const stream = events(await response.text());
-  const done = stream.at(-1);
-  assert.equal(done.type, 'done');
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('content-type') ?? '', /application\/json/);
+  const { data } = await response.json();
   const expected = f.keys.map((key) => key.topic_id).reverse();
-  assert.deepEqual(done.profile.wordOrder, expected);
-  assert.deepEqual(f.repositories.profiles.find(1)?.wordOrder, expected);
-  assert.equal(f.repositories.profiles.find(1)?.learningRoute, done.profile.learningRoute);
-  assert.equal(f.repositories.profiles.find(2), null);
-  assert.equal(f.state.modelCalls, 1);
+  assert.deepEqual(data.topicIds, expected);
+  assert.deepEqual(Object.keys(data).sort(), ['rationale', 'topicIds']);
+  assert.deepEqual(f.repositories.books.find(77)?.topicIds, expected);
+  assert.equal(f.repositories.profiles.find(1), null);
+  assert.equal(f.state.modelCalls, 3);
   assert.equal(f.state.metadataCalls, 21);
   assert.equal(f.state.maxMetadata, 1);
 
-  const input = f.state.requests[0];
-  assert.equal(input.stream, true);
-  assert.deepEqual(input.response_format, { type: 'json_object' });
-  assert.equal(input.max_completion_tokens, 32768);
+  for (const request of f.state.requests) {
+    assert.equal(request.stream, true);
+    assert.deepEqual(request.response_format, { type: 'json_object' });
+    assert.equal(request.max_completion_tokens, 32768);
+  }
 
-  const prompt = JSON.parse(input.messages[1].content);
-  assert.deepEqual(Object.keys(prompt), ['bookIntroduction', 'words']);
-  assert.ok(prompt.bookIntroduction.includes('常用词入门'));
-  assert.equal(prompt.words.length, 4000);
-  assert.deepEqual(
-    prompt.words.map((word: any) => word.topicId),
-    f.keys.map((key) => key.topic_id),
-  );
-  assert.equal(prompt.words[1].meanCn, '');
-  assert.equal(
-    stream
-      .filter((event) => event.type === 'rationale_delta')
-      .map((event) => event.text)
-      .join(''),
-    done.profile.learningRoute,
-  );
-  assert.equal(stream.filter((event) => event.stage === 'ordering').at(-1).completed, 4000);
-
-  const reloaded = await fetch(new URL('api/learning-agent/profile', f.agentUrl), { headers: { access_token: 'user-a' } });
-  assert.deepEqual((await reloaded.json()).data, done.profile);
+  const prompts = f.state.requests.map((request) => JSON.parse(request.messages[1].content));
+  assert.equal(prompts[0].bookName, '词书77');
+  assert.match(prompts[0].bookIntroduction, /常用词入门/);
+  assert.equal(prompts[0].words.length, 4000);
+  assert.deepEqual(Object.keys(prompts[0].words[0]), ['topicId', 'word', 'means']);
+  assert.equal(prompts[0].words[1].means, '');
+  assert.equal(prompts[1].category.name, '核心');
+  assert.equal(prompts[2].category.name, '场景');
+  assert.deepEqual(prompts[1].words, prompts[0].words);
+  assert.deepEqual(prompts[2].words, prompts[0].words);
+  assert.deepEqual(prompts[1].assignedTopicIds, []);
+  assert.deepEqual(prompts[2].assignedTopicIds, expected.slice(0, 2000));
 });
 
-test('supports the configured legacy output parameter without a second model call', async (t) => {
-  const f = await fixture(t, 3, { legacyLimit: true });
-  assert.equal(events(await (await f.generate()).text()).at(-1).type, 'done');
-  assert.equal(f.state.requests[0].max_tokens, 40000);
-  assert.equal(f.state.requests[0].max_completion_tokens, undefined);
-  assert.equal(f.state.modelCalls, 1);
-});
-
-test('invalid or truncated AI output never saves or silently repairs the route; retry succeeds', async (t) => {
+test('deduplicates overlapping categories and repairs the actual missing set once at the end', async (t) => {
   const f = await fixture(t);
+  f.state.mode = 'overlap';
+  const response = await f.generate();
+  assert.equal(response.status, 200);
+  assert.deepEqual((await response.json()).data.topicIds, [10006, 10005, 10004, 10003, 10002, 10001]);
+  assert.equal(f.state.modelCalls, 4);
+  const repair = JSON.parse(f.state.requests[3].messages[1].content);
+  assert.deepEqual(repair.words.map((word: { topicId: number }) => word.topicId), [10001, 10002]);
+  assert.deepEqual(Object.keys(repair), ['words']);
+});
 
-  for (const mode of ['duplicate', 'missing', 'extra', 'empty', 'json', 'length', 'error']) {
+test('malformed outline, invalid category IDs and unsuccessful repairs preserve every old field', async (t) => {
+  const f = await fixture(t);
+  assert.equal((await f.generate()).status, 200);
+  const original = f.repositories.books.find(77);
+
+  for (const mode of ['empty', 'bad_outline', 'extra', 'invalid_id', 'repair_missing', 'repair_duplicate', 'repair_extra', 'json', 'length', 'error']) {
     f.state.mode = mode;
-    const calls = f.state.modelCalls;
-    const result = events(await (await f.generate()).text()).at(-1);
-    assert.equal(result.type, 'error', mode);
-    assert.equal(result.code, 502, mode);
-    assert.equal(f.state.modelCalls, calls + 1);
-    assert.equal(f.repositories.profiles.find(1)?.learningRoute, null);
-    assert.equal(f.repositories.profiles.find(1)?.wordOrder, null);
-    assert.equal(f.repositories.profiles.find(1)?.bookId, 77);
+    const before = f.state.modelCalls;
+    const response = await f.generate();
+    assert.equal(response.status, 502, mode);
+    assert.deepEqual(f.repositories.books.find(77), original, mode);
+    assert.equal(f.state.modelCalls - before, mode.startsWith('repair_') ? 4 : ['extra', 'invalid_id'].includes(mode) ? 2 : 1);
   }
 
   f.state.mode = 'success';
-  assert.equal(events(await (await f.generate()).text()).at(-1).type, 'done');
+  assert.equal((await f.generate()).status, 200);
 });
 
-test('missing or mismatched metadata fails before AI and allows retry', async (t) => {
+test('repeated requests always regenerate and retain created_at while replacing validated data', async (t) => {
+  const f = await fixture(t);
+  assert.equal((await f.generate()).status, 200);
+  f.database.prepare("UPDATE agent_book SET created_at = 'original', updated_at = 'previous' WHERE book_id = 77").run();
+  const calls = f.state.modelCalls;
+  f.state.mode = 'long_summary';
+  const response = await f.generate();
+  assert.equal(response.status, 200);
+  const { data } = await response.json();
+  const saved = f.repositories.books.find(77);
+  assert.equal(f.state.modelCalls, calls + 3);
+  assert.equal(saved?.createdAt, 'original');
+  assert.notEqual(saved?.updatedAt, 'previous');
+  assert.equal(saved?.rationale, data.rationale);
+  assert.equal([...data.rationale].length, 100);
+  assert.ok(data.rationale.endsWith('…'));
+});
+
+test('shared profiles use book data across accounts and switches without changing users or revisions', async (t) => {
+  const f = await fixture(t);
+  await f.select();
+  await f.select(77, 'user-b');
+  const before = f.database.prepare('SELECT * FROM user_agent_profile ORDER BY user_id').all();
+  assert.equal((await f.generate()).status, 200);
+  assert.deepEqual(f.database.prepare('SELECT * FROM user_agent_profile ORDER BY user_id').all(), before);
+  const first = f.repositories.profiles.find(1);
+  const second = f.repositories.profiles.find(2);
+  assert.deepEqual(first?.wordOrder, second?.wordOrder);
+  assert.equal(first?.bookIntroduction, '常用词入门，循序渐进。');
+  assert.equal(first?.learningRoute, f.repositories.books.find(77)?.rationale);
+  await f.select(88);
+  assert.equal(f.repositories.profiles.find(1)?.wordOrder, null);
+  await f.select();
+  assert.deepEqual(f.repositories.profiles.find(1)?.wordOrder, first?.wordOrder);
+  const response = await fetch(new URL('api/learning-agent/profile', f.agentUrl), { headers: { access_token: 'user-b' } });
+  assert.deepEqual((await response.json()).data.wordOrder, first?.wordOrder);
+});
+
+test('key, token and book validation reject requests before expensive operations; old endpoint is gone', async (t) => {
+  const f = await fixture(t);
+  assert.equal((await f.generate(77, { key: '' })).status, 403);
+  assert.equal((await f.generate(77, { key: 'incorrect' })).status, 403);
+  assert.equal(f.state.helperRequests.length, 0);
+  assert.equal((await f.generate(77, { token: '' })).status, 401);
+  assert.equal((await f.generate(77, { token: 'expired' })).status, 401);
+  assert.equal((await f.generate(0)).status, 400);
+  assert.equal((await f.generate(-1)).status, 400);
+  assert.equal((await f.generate(1.5)).status, 400);
+  assert.equal((await f.generate(Number.MAX_SAFE_INTEGER + 1)).status, 400);
+  assert.equal((await f.generate(999)).status, 404);
+  const old = await fetch(new URL('api/learning-agent/profile/learning-route', f.agentUrl), { method: 'POST' });
+  assert.equal(old.status, 404);
+  assert.equal(f.state.modelCalls, 0);
+  assert.equal(f.state.metadataCalls, 0);
+  const disabled = await fixture(t, 3, { key: '' });
+  assert.equal((await disabled.generate()).status, 503);
+  assert.equal(disabled.state.helperRequests.length, 0);
+});
+
+test('missing, mismatched or empty word data fails before AI, and retry works', async (t) => {
   const f = await fixture(t);
   f.state.missing.add(10001);
-  assert.equal(events(await (await f.generate()).text()).at(-1).type, 'error');
+  assert.equal((await f.generate()).status, 502);
   assert.equal(f.state.metadataCalls, 2);
-  assert.equal(f.state.modelCalls, 0);
   f.state.missing.clear();
   f.state.badKey = true;
-  assert.equal(events(await (await f.generate()).text()).at(-1).type, 'error');
-  assert.equal(f.state.modelCalls, 0);
+  assert.equal((await f.generate()).status, 502);
   f.state.badKey = false;
-  assert.equal(events(await (await f.generate()).text()).at(-1).type, 'done');
+  f.state.emptyRoadmap = true;
+  assert.equal((await f.generate()).status, 502);
+  assert.equal(f.state.modelCalls, 0);
+  assert.equal(f.repositories.books.find(77), null);
+  f.state.emptyRoadmap = false;
+  assert.equal((await f.generate()).status, 200);
 });
 
-test('closing the stream aborts the model, rejects duplicate submissions and leaves the new book saved', async (t) => {
+test('same-book concurrency is blocked across users; switching books does not cancel planning', async (t) => {
+  let release = () => {};
+  let notify = () => {};
+  const started = new Promise<void>((resolve) => { notify = resolve; });
+  const waiting = new Promise<void>((resolve) => { release = resolve; });
+  const f = await fixture(t, 3, { planner: async ({ bookName, words }) => {
+    if (bookName === '词书77') {
+      notify();
+      await waiting;
+    }
+
+    return { rationale: '路线', topicIds: words.map((word) => word.topicId) };
+  } });
+  t.after(release);
+  const pending = f.generate();
+  await started;
+  assert.equal((await f.generate(77, { token: 'user-b' })).status, 409);
+  assert.equal((await f.generate(88)).status, 200);
+  await f.select(88);
+  release();
+  assert.equal((await pending).status, 200);
+  assert.equal(f.repositories.books.find(77)?.topicIds.length, 3);
+  assert.equal(f.repositories.profiles.find(1)?.bookId, 88);
+});
+
+test('disconnect aborts the model without replacing old data and releases the book lock', async (t) => {
   const f = await fixture(t);
+  assert.equal((await f.generate()).status, 200);
+  const original = f.repositories.books.find(77);
   f.state.mode = 'hold';
   const controller = new AbortController();
   const started = once(f.signal, 'model_started');
-  const response = await f.generate(1, controller);
+  const pending = f.generate(77, { signal: controller.signal });
+  const rejected = assert.rejects(pending);
+  await started;
   const closed = once(f.signal, 'model_closed');
-  await started;
-  assert.equal((await f.generate()).status, 409);
-  const text = response.text();
   controller.abort();
-  await assert.rejects(text);
+  await rejected;
   await closed;
-  assert.equal(f.repositories.profiles.find(1)?.bookId, 77);
-  assert.equal(f.repositories.profiles.find(1)?.wordOrder, null);
-  assert.equal(f.state.modelCalls, 1);
-});
-
-test('timeout sends heartbeats and a terminal error without saving', async (t) => {
-  const f = await fixture(t, 3, { timeout: 180 });
-  f.state.mode = 'hold';
-  const text = await (await f.generate()).text();
-  assert.ok(text.includes(': heartbeat'));
-  assert.equal(events(text).at(-1).code, 504);
-  assert.equal(f.repositories.profiles.find(1)?.wordOrder, null);
-});
-
-test('A to B to A invalidates older requests and their saved revisions', async (t) => {
-  const f = await fixture(t);
-  f.state.mode = 'hold';
-  const started = once(f.signal, 'model_started');
-  const response = await f.generate();
-  await started;
-  await f.select(88);
-  const current = await f.select(77);
-  assert.equal(current.bookRevision, 3);
-  assert.equal(events(await response.text()).at(-1).code, 409);
-  assert.equal((await f.generate(1)).status, 409);
-  assert.throws(() => f.repositories.profiles.saveLearningRoute(1, 77, 1, '旧请求', [1]), /词书已更换/);
-  assert.equal(f.repositories.profiles.find(1)?.wordOrder, null);
+  assert.deepEqual(f.repositories.books.find(77), original);
   f.state.mode = 'success';
-  assert.equal(events(await (await f.generate(3)).text()).at(-1).type, 'done');
+  assert.equal((await f.generate()).status, 200);
 });
 
-test('database failure does not partially persist rationale or order', async (t) => {
+test('timeout returns JSON 504, cancels the model and leaves no book record', async (t) => {
+  const f = await fixture(t, 3, { timeout: 150 });
+  f.state.mode = 'hold';
+  const response = await f.generate();
+  assert.equal(response.status, 504);
+  assert.equal((await response.json()).code, 504);
+  assert.equal(f.repositories.books.find(77), null);
+  f.state.mode = 'success';
+  assert.equal((await f.generate()).status, 200);
+});
+
+test('a database error cannot partially replace an existing book', async (t) => {
   const f = await fixture(t);
-  f.database.exec(
-    "CREATE TRIGGER reject_route BEFORE UPDATE OF word_order ON user_agent_profile BEGIN SELECT RAISE(FAIL, 'test failure'); END",
-  );
-  assert.equal(events(await (await f.generate()).text()).at(-1).code, 500);
-  assert.equal(f.repositories.profiles.find(1)?.learningRoute, null);
-  assert.equal(f.repositories.profiles.find(1)?.wordOrder, null);
+  assert.equal((await f.generate()).status, 200);
+  const original = f.repositories.books.find(77);
+  f.database.exec("CREATE TRIGGER reject_route BEFORE UPDATE ON agent_book BEGIN SELECT RAISE(FAIL, 'test failure'); END");
+  f.state.mode = 'long_summary';
+  assert.equal((await f.generate()).status, 500);
+  assert.deepEqual(f.repositories.books.find(77), original);
 });
 
-test('an aborted previous selection cannot block or overwrite a new route while it winds down', async (t) => {
-  let release!: () => void;
-  let notify!: () => void;
-  let calls = 0;
-  const started = new Promise<void>((resolve) => {
-    notify = resolve;
-  });
-  const blocked = new Promise<void>((resolve) => {
-    release = resolve;
-  });
-  const f = await fixture(t, 3, {
-    planner: async ({ words }) => {
-      calls++;
+test('supports legacy model output limits for every stage and fails clearly without configuration', async (t) => {
+  const f = await fixture(t, 3, { legacyLimit: true });
+  assert.equal((await f.generate()).status, 200);
+  assert.equal(f.state.modelCalls, 3);
 
-      if (calls === 1) {
-        notify();
-        await blocked;
-      }
+  for (const request of f.state.requests) {
+    assert.equal(request.max_tokens, 40000);
+    assert.equal(request.max_completion_tokens, undefined);
+  }
 
-      return { rationale: calls === 1 ? '旧路线' : '新路线', topicIds: words.map((word) => word.topicId) };
-    },
-  });
-  const old = await f.generate();
-  await started;
-  await f.select(88);
-  await f.select(77);
-  const fresh = await f.generate(3);
-  assert.equal(fresh.status, 200);
-  assert.equal(events(await fresh.text()).at(-1).type, 'done');
-  const saved = f.repositories.profiles.find(1);
-  release();
-  assert.equal(events(await old.text()).at(-1).code, 409);
-  assert.deepEqual(f.repositories.profiles.find(1), saved);
+  const missing = await fixture(t, 3, { planner: createRoutePlanner({}) });
+  const response = await missing.generate();
+  assert.equal(response.status, 503);
+  assert.match((await response.json()).message, /OPENAI_MODEL/);
+  assert.equal(missing.repositories.books.find(77), null);
 });
 
-test('route identity and revision validation prevents unauthenticated or other-account model calls', async (t) => {
-  const f = await fixture(t, 3);
-  assert.equal((await f.generate(1, undefined, 'expired')).status, 401);
-  assert.equal((await f.generate(1, undefined, 'user-b')).status, 409);
-  assert.equal((await f.generate(99)).status, 409);
-  const invalid = await fetch(new URL('api/learning-agent/profile/learning-route', f.agentUrl), {
-    method: 'POST',
-    headers: { access_token: 'user-a' },
-    body: JSON.stringify({
-      bookId: 77,
-      bookRevision: 1,
-      userId: 2,
-    }),
-  });
-  assert.equal(invalid.status, 400);
-  assert.equal(f.state.modelCalls, 0);
-});
-
-test('missing model configuration fails clearly while preserving the chosen book', async (t) => {
-  const f = await fixture(t, 3, { planner: createRoutePlanner({}) });
-  const result = events(await (await f.generate()).text()).at(-1);
-  assert.equal(result.code, 503);
-  assert.match(result.message, /OPENAI_MODEL/);
-  assert.equal(f.repositories.profiles.find(1)?.bookId, 77);
-});
-
-test('old databases gain route columns and retain other profile data', () => {
+test('legacy database gains shared storage, ignores personal routes and retains old columns and progress', () => {
   const directory = mkdtempSync(join(tmpdir(), 'agent-legacy-'));
   const filename = join(directory, 'profile.sqlite');
   const database = new DatabaseSync(filename);
-  database.exec(`CREATE TABLE user_agent_profile (user_id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, book_introduction TEXT, created_at TEXT, updated_at TEXT);
-    INSERT INTO user_agent_profile VALUES (1, 77, '原简介', 'original', 'original');`);
+  database.exec(`CREATE TABLE user_agent_profile (
+    user_id INTEGER PRIMARY KEY, book_id INTEGER NOT NULL, book_introduction TEXT,
+    learning_route TEXT, word_order TEXT, created_at TEXT, updated_at TEXT
+  );
+    INSERT INTO user_agent_profile VALUES (1, 77, '原简介', '私人旧路线', '[3,2,1]', 'original', 'original');`);
   database.close();
   const repositories = openRepositories(filename);
+  const inspecting = new DatabaseSync(filename);
 
   try {
     assert.deepEqual(repositories.profiles.find(1), {
-      bookId: 77,
-      bookIntroduction: '原简介',
-      learningRoute: null,
-      wordOrder: null,
-      bookRevision: 1,
-      dailyNew: 10,
-      dailyReview: 5,
+      bookId: 77, bookIntroduction: '原简介', learningRoute: null, wordOrder: null,
+      bookRevision: 1, dailyNew: 10, dailyReview: 5,
     });
-    repositories.profiles.saveLearningRoute(1, 77, 1, '基础优先', [3, 2, 1]);
-    assert.deepEqual(repositories.profiles.find(1)?.wordOrder, [3, 2, 1]);
+    repositories.books.save({ bookId: 77, name: '书名', introduction: '共享简介' }, { rationale: '共享路线', topicIds: [2, 1, 3] });
+    assert.deepEqual(repositories.profiles.find(1)?.wordOrder, [2, 1, 3]);
+    assert.equal(repositories.profiles.find(1)?.bookIntroduction, '共享简介');
+    repositories.profiles.selectBook(1, 88, '其他词书');
+    const row = inspecting.prepare('SELECT learning_route, word_order, created_at FROM user_agent_profile').get();
+    assert.equal(row?.learning_route, '私人旧路线');
+    assert.equal(row?.word_order, '[3,2,1]');
+    assert.equal(row?.created_at, 'original');
   } finally {
+    inspecting.close();
     repositories.close();
     rmSync(directory, { recursive: true, force: true });
   }
-});
-
-
-test('rejected preparation during route generation never freezes a batch from the old route', async (t) => {
-  const f = await fixture(t);
-  f.repositories.profiles.saveLearningRoute(1, 77, 1, '旧路线', f.keys.map((key) => key.topic_id));
-  f.state.mode = 'hold';
-  const controller = new AbortController();
-  const started = once(f.signal, 'model_started');
-  const response = await f.generate(1, controller);
-  await started;
-  const preparation = await fetch(new URL('api/learning-agent/profile/prepare-words', f.agentUrl), {
-    method: 'POST',
-    headers: { access_token: 'user-a', 'Content-Type': 'application/json' },
-    body: JSON.stringify({ bookId: 77, bookRevision: 1 }),
-  });
-  assert.equal(preparation.status, 409);
-  assert.equal(f.repositories.sessions.active(1, 77), null);
-  const reading = response.text();
-  controller.abort();
-  await assert.rejects(reading);
 });

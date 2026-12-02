@@ -4,6 +4,16 @@ export function migrateDatabase(database: DatabaseSync): void {
   database.exec(`
     PRAGMA busy_timeout = 3000;
 
+    CREATE TABLE IF NOT EXISTS agent_book (
+      book_id INTEGER PRIMARY KEY CHECK (book_id > 0),
+      book_name TEXT NOT NULL,
+      book_introduction TEXT NOT NULL,
+      learning_route TEXT NOT NULL,
+      word_order TEXT NOT NULL CHECK (json_valid(word_order)),
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    ) STRICT;
+
     CREATE TABLE IF NOT EXISTS user_agent_profile (
       user_id INTEGER PRIMARY KEY,
       book_id INTEGER NOT NULL CHECK (book_id > 0),

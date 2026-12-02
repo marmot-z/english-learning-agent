@@ -2,9 +2,9 @@ import { createAgentServer, openRepositories } from './bootstrap.js';
 import { loadEnvironment, readServerConfig } from './config.js';
 
 loadEnvironment();
-const { host, port, helperBaseUrl, databasePath } = readServerConfig();
+const { host, port, helperBaseUrl, databasePath, internalApiKey, routeTimeoutMs } = readServerConfig();
 const repositories = openRepositories(databasePath);
-const server = createAgentServer(helperBaseUrl, repositories);
+const server = createAgentServer(helperBaseUrl, repositories, { internalApiKey, routeTimeoutMs });
 server.on('close', () => repositories.close());
 
 server.listen(port, host, () => {

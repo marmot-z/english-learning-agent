@@ -73,12 +73,9 @@ function fixture(t: TestContext, words = [word()], preparedCount = words.length)
   let repositories = openRepositories(filename);
   const database = new DatabaseSync(filename);
   repositories.profiles.selectBook(1, 77, '年金');
-  repositories.profiles.saveLearningRoute(
-    1,
-    77,
-    1,
-    '路线',
-    words.map((item) => item.topicId),
+  repositories.books.save(
+    { bookId: 77, name: '词书77', introduction: '年金' },
+    { rationale: '路线', topicIds: words.map((item) => item.topicId) },
   );
   const snapshot = repositories.profiles.find(1)!;
   const preparing = repositories.sessions.start(1, snapshot)!;
@@ -256,7 +253,7 @@ test('restores per-book progress, isolates accounts, rejects stale tabs and reta
   f.repositories.profiles.selectBook(1, 88, '其他词书');
   assert.throws(() => f.repositories.sessions.action(1, old), /词书/);
   f.repositories.profiles.selectBook(1, 77, '原词书');
-  assert.equal(f.repositories.profiles.find(1)?.wordOrder, null);
+  assert.deepEqual(f.repositories.profiles.find(1)?.wordOrder, [11, 12]);
   assert.equal(f.repositories.sessions.start(1, f.repositories.profiles.find(1)!)?.id, f.session.id);
   const snapshot = f.repositories.profiles.find(1)!;
   const replacement = word();

@@ -17,10 +17,10 @@ src/
 │   ├── request.ts             # 请求体读取与大小限制
 │   ├── response.ts            # JSON 响应
 │   ├── sse.ts                 # 事件发送、心跳、连接清理
-│   └── routes/                # 档案、路线、准备、学习、小结接口
+│   └── routes/                # 档案、后台词书路线、准备、学习、小结接口
 ├── modules/
 │   ├── profile/               # 档案、选书、计划及其存储
-│   ├── learning-route/        # 规划流程、提示词、增量解析与校验
+│   ├── learning-route/        # 词书共享存储、分类规划、排序与校验
 │   ├── words/                 # 单词结构、逐词准备、内容生成与缓存
 │   ├── study/                 # 学习状态机、翻译批改、会话与提交回执
 │   ├── summary/               # 统计证据、评分与建议、校验、历史存储
@@ -33,11 +33,11 @@ src/
 └── shared/request-error.ts    # 公共错误类型
 ```
 
-调用关系为 HTTP 路由 → 业务服务 → 仓储或注入的客户端。各功能的提示词和结果校验留在所属业务模块，公共 AI 客户端统一模型请求和 JSON 流式读取；路线规划通过增量回调更新进度。`study/session.ts` 和 `study/translation.ts` 保存纯学习规则、翻译结构与批注处理，不依赖模型客户端。
+调用关系为 HTTP 路由 → 业务服务 → 仓储或注入的客户端。各功能的提示词和结果校验留在所属业务模块，公共 AI 客户端统一模型请求和 JSON 流式读取；路线规划由后台接口同步执行，完整校验及保存后返回 JSON。`study/session.ts` 和 `study/translation.ts` 保存纯学习规则、翻译结构与批注处理，不依赖模型客户端。
 
-`openRepositories` 使用同一连接创建档案、单词、会话和小结仓储，建表升级后恢复中断任务。会话完成的计数、日期、状态、提交回执和小结记录仍处于同一个事务中。构造单个仓储不会重置运行中的任务。
+`openRepositories` 使用同一连接创建词书、档案、单词、会话和小结仓储，建表升级后恢复中断任务。会话完成的计数、日期、状态、提交回执和小结记录仍处于同一个事务中。构造单个仓储不会重置运行中的任务。
 
-SSE 的连接取消交给业务服务处理：路线与翻译批改随连接关闭取消；单词准备共享目标任务，最后一个订阅者退出才取消；小结评分与建议独立执行，页面离开后继续生成并缓存。学习任务状态按应用实例隔离，换书仍会取消旧路线、准备和批改任务。
+后台路线规划和 SSE 翻译批改随连接关闭取消；单词准备共享目标任务，最后一个订阅者退出才取消；小结评分与建议独立执行，页面离开后继续生成并缓存。学习任务状态按应用实例隔离，换书取消旧单词准备和批改任务，不影响词书共享路线的后台生成。
 
 测试保留在 `test/`，使用本地模拟 Proxy、模型与临时数据库。`npm run build` 会先清理旧 `dist/`，生成入口仍为 `dist/server.js`。
 
@@ -62,22 +62,54 @@ BAICIZHAN_HELPER_API_BASE_URL=http://127.0.0.1:18033 npm run dev
 
 - `BAICIZHAN_HELPER_API_BASE_URL` 指向 Web 所用的同一个助手代理。Agent 使用请求中的 `access_token` 调用代理的 `/userInfoWithVip` 核验用户 ID，并通过 `/booksInfo` 查找词书。
 - `LEARNING_AGENT_DB_PATH` 指定 Agent 的 SQLite 文件，默认 `.data/learning-agent-web.sqlite`。相对路径以项目根目录为基准，服务启动时创建 `user_agent_profile` 表。
-- 对外的 `GET /agent/profile` 读取当前账号的档案，无记录时 `data` 为 `null`。`PUT /agent/profile/book` 接收 `{ "bookId": 123 }` 并返回更新后的档案。换书保存新书的目录简介，清空学习路线和单词排序。
-- 选书成功后，Web 自动打开路线弹窗并调用 `POST /agent/profile/learning-route`，提交 `{ "bookId": 123, "bookRevision": 1 }`。服务端通过 `roadmap → wordListWordMetaV2` 获取全书词表，元信息每批 200 条串行加载，上一批完成后再请求下一批，缺失拼写补查一次。
-- 全量简介和 `{ topicId, word, meanCn }` 数组通过一次模型请求生成 `{ rationale, topicIds }`。学习路线概要 rationale 限制在 100 字以内（含标点、英文字母）；超长结果截短后保存，页面对已有长概要同样限制展示长度，省略号计入 100 字。完整校验成功后，一次更新 `learning_route` 和 `word_order`；档案响应包含 `learningRoute`、`wordOrder` 和 `bookRevision`。启动时自动补齐旧表缺失的路线字段。
-- SSE 事件包含 `progress`、`rationale_delta`、`done`、`error`，每 10 秒发送心跳。`done.profile` 是已保存的完整档案。换书版本冲突返回 409，避免旧任务覆盖新书。
-- 关闭弹窗、离开页面或切换账号会中止未完成规划；新选择的词书仍保留。失败可重试，无路线的档案提供手动生成入口，刷新页面不会自动消耗模型请求。
+- 对外的 `GET /agent/profile` 读取当前账号的档案，无记录时 `data` 为 `null`。`PUT /agent/profile/book` 接收 `{ "bookId": 123 }` 并返回更新后的档案。换书保存目录简介，并递增选书版本；不会触发 AI 规划。
+- `learningRoute` 和 `wordOrder` 从当前词书的共享记录读取；`bookIntroduction` 优先使用共享词书简介，没有共享记录时沿用选书时保存的简介。所有账号使用同一份路线，已学记录和学习批次仍按账号隔离。
+- 尚未规划的词书返回 `learningRoute=null`、`wordOrder=null`，页面显示“暂未规划，当前按词书原顺序学习”，允许开始学习。旧用户档案的路线字段保留在 SQLite 中，但停止读写，不自动迁移为共享路线。
+
+## 后台预生成词书路线
+
+`POST /api/learning-agent/internal/books/:bookId/learning-route` 是单词书同步规划接口，不依赖调用者的选书或选书版本，也不会修改其学习档案。通过 Web 代理时对应 `/agent/internal/books/:bookId/learning-route`。旧的 `/agent/profile/learning-route` 已移除，用户页面没有规划入口。
+
+服务端配置：
+
+| 变量 | 说明 |
+| --- | --- |
+| `LEARNING_AGENT_INTERNAL_API_KEY` | 后台专用密钥，仅保存在服务端和调用端；不配置时接口返回 503 |
+| `LEARNING_AGENT_ROUTE_TIMEOUT_MS` | 整本词书规划总超时，默认 `1800000`（30 分钟），取正整数毫秒 |
+
+请求需要同时携带有效的 `access_token` 和 `x-learning-agent-key`，无请求体。密钥缺失或错误返回 403；登录令牌缺失或失效返回 401；非法词书 ID 返回 400，目录中无此词书返回 404。同一服务实例同一本词书已有任务时返回 409，不同词书可分别执行。
+
+```sh
+curl --fail-with-body --max-time 1860 -X POST \
+  'http://127.0.0.1:18034/api/learning-agent/internal/books/123/learning-route' \
+  -H "access_token: ${HELPER_ACCESS_TOKEN}" \
+  -H "x-learning-agent-key: ${LEARNING_AGENT_INTERNAL_API_KEY}"
+```
+
+成功响应为 `{ "code": 200, "data": { "topicIds": [11, 22, 33], "rationale": "先学核心表达，再按日常场景展开，逐步提高难度。" } }`。每次调用均重新规划，无缓存直返或强制参数；后续可由调用端逐本执行。不提供批量任务或状态查询接口。
+
+规划流程：
+
+1. 通过既有 `roadmap → wordListWordMetaV2` 获取全书词表，元信息每批 200 条串行加载，缺失拼写补查一次。输入 AI 的单词统一为 `{ topicId, word, means }`。
+2. 首次向 AI 提供词书名称、简介和全部单词，返回有顺序的大分类（名称、范围与目标、内部排序原则）和中文路线概要。
+3. 依次为每类调用 AI；每次提供全部单词、整体分类、当前分类及已分配 topicId，选出当前类的所有单词并内部排序。
+4. 按分类和内部顺序拼接，重复 ID 保留首次出现的位置。以集合差检查遗漏；仅将遗漏单词交给 AI 再排序一次，追加到末尾。
+5. 校验最终列表与原词书集合完全一致且无重复；无效格式、词书外 ID 或补排仍不完整时返回 502。概要最多 100 个 Unicode 字符，含标点和英文字母，超长时截短，省略号计入限制。
+
+启动迁移新增 `agent_book`，包含 `book_id`（主键）、`book_name`、`book_introduction`、`learning_route`、`word_order`（topicId JSON 数组）、`created_at` 和 `updated_at`。分类及中间结果不保存。全部成功后通过单条 upsert 原子更新词书资料和路线，保留首次创建时间；取词、AI、数据库失败、超时或断连都保留旧结果，超时返回 504。
+
+已有学习批次的选词顺序保持固定，后台重建不打断学习；新批次使用最新共享路线。更新时先备份 SQLite 并部署 Agent，再部署 Web。客户端等待时间和经过的网关超时须超过规划总超时；默认配置建议至少 31 分钟。密钥不进入前端配置、页面或响应。
 
 ## 准备学习单词
 
 “开始学习”创建或恢复本词书的固定学习批次，只准备当前第一个未完成单词的完整资源即可进入学习页。学习当前词时，Web 预加载紧邻下一词的资料和 AI 内容；切换时若资源未就绪则显示 loading，失败可原地重试。每次完成基础信息、搭配、拼写、翻译批改和例句听写，再学习下一个词。
 
 - `GET /agent/profile` 增加 `dailyNew`、`dailyReview`。`PUT /agent/profile/plan` 接收 `{ "dailyNew": 10, "dailyReview": 5 }`，返回完整档案；两项须为非负安全整数，按账号保存，切换词书时沿用。复习数量暂不参与选词。
-- `POST /agent/profile/prepare-words` 接收 `{ "bookId": 123, "bookRevision": 1 }`，从服务端的 `word_order` 按顺序取前 `dailyNew` 个未学词，只排除当前账号、当前词书中 `learning_count > 0` 的记录。不按日期锁定任务；剩余不足时返回实际数量，耗尽时返回空列表。
+- `POST /agent/profile/prepare-words` 接收 `{ "bookId": 123, "bookRevision": 1 }`，从词书共享路线的 `word_order` 按顺序取前 `dailyNew` 个未学词，只排除当前账号、当前词书中 `learning_count > 0` 的记录。不按日期锁定任务；剩余不足时返回实际数量，耗尽时返回空列表。尚无共享路线时先读取 roadmap，按 topicId 首次出现去重后使用原词书顺序，不保存为 AI 路线。
 - Agent 每次只加载 roadmap 和一个目标词的详情、听力选项，不继续准备后续词。roadmap 的 options topicId 会解析为拼写和中文释义，干扰词不创建学习记录；明确缺失的资源允许跳过对应环节，请求异常须重试。`/word/{topicId}` 的 `bookId` 使用 roadmap 条目的 `word_level_id`，同时传入 `tagId` 和 `channel=STUDY`。缺少音标、读音或例句允许预览，缺少有效拼写或 topic 不匹配则该词失败，不使用后续词替换。
 - 新表 `user_agent_word_learning` 以 `(user_id, book_id, topic_id)` 为主键，保存拼写、学习次数、错误次数、资料缓存 `word_details`、AI JSON `last_ai_content`、创建时间及更新时间。取得有效拼写后先保存资料和零次记录；补充内容保留原有次数和创建时间。资料和 AI 缓存均为 v2，带来源 TopicKey；旧缓存按需升级。媒体或选项补齐不会使输入词义未变的合格 AI 缓存失效。
 - 对当前目标词资料有效且 AI 缺失时单独调用一次模型，使用下文相同的模型配置；不自动重发。每词生成 1～3 个常用含义、1～3 个含用法介绍和双语用例的搭配（通常 1～2 个），每个搭配通过唯一 collocationId 对应一道不同于教学例句的翻译题，附参考英文和句式提示。完整 JSON 返回后校验目标词；缺失、重复或字段无效时该词失败，额外词不保存。截断或无法解析时不保存任何未校验 AI 内容。
-- 重复准备复用有效资料和 AI；失败重试只补齐该词缺失内容。同一账号、词书版本、会话和目标词共享一个准备请求，最后一个订阅者退出时才取消；已保存记录保留。准备和路线生成按账号互斥，换书中止旧准备并保留该词书批次；每日数量和路线修改从下一批生效。资源写入事务合并最新会话，不覆盖答题、草稿或批改状态，预加载下一词不增加学习 revision。
+- 重复准备复用有效资料和 AI；失败重试只补齐该词缺失内容。同一账号、词书版本、会话和目标词共享一个准备请求，最后一个订阅者退出时才取消；已保存记录保留。词书后台规划可与学习准备同时执行，换书中止旧准备并保留该词书批次；每日数量和路线修改从下一批生效。资源写入事务合并最新会话，不覆盖答题、草稿或批改状态，预加载下一词不增加学习 revision。
 
 - `POST /agent/profile/study-session/prepare-word` 接收 `{ "sessionId": "UUID", "bookRevision": 1, "topicId": 123 }`，服务端仅允许准备当前词或紧邻下一词，且当前词必须先就绪才能预取下一词。成功发送 `word_ready` 后以 `{ type: "done", sessionId, word }` 结束；失败发送 `error`，保留当前学习进度。
 
@@ -108,7 +140,7 @@ npm start
 
 生产进程监听 `127.0.0.1:18034`，默认连接同机 Proxy `http://127.0.0.1:18033`。通过项目根目录的 `.env` 或进程环境设置生产配置。将 `LEARNING_AGENT_DB_PATH` 指到服务用户可写的持久目录，以便更新程序时保留学习档案。
 
-Nginx 使用 Proxy 仓库的 `deploy/nginx.conf`，将同域 `/agent/*` 映射到本服务的 `/api/learning-agent/*`，并保留 `access_token` 请求头。普通接口走同机 Proxy，登录后在 Web 的 `/page/learning-agent` 使用 Agent 功能。
+Nginx 将同域 `/agent/*` 映射到本服务的 `/api/learning-agent/*`，并保留 `access_token` 请求头。普通接口走同机 Proxy，登录后在 Web 的 `/page/learning-agent` 使用 Agent 功能。
 
 ## 模型配置
 
@@ -119,12 +151,12 @@ Nginx 使用 Proxy 仓库的 `deploy/nginx.conf`，将同域 `/agent/*` 映射�
 | `OPENAI_BASE_URL` | CLIProxyAPI 的 API 根地址，保留 `/v1` | 阿里云百炼工作空间的 OpenAI 兼容根地址，保留 `/compatible-mode/v1` |
 | `OPENAI_API_KEY` | CLIProxyAPI 访问密钥 | 阿里云百炼 API Key |
 | `OPENAI_MODEL` | CLIProxyAPI 提供的模型名称 | 百炼工作空间支持的 Qwen 模型名称 |
-| `OPENAI_MAX_OUTPUT_TOKENS` | 默认 `32768` | 按模型能力配置，需容纳整本词书的完整排序 |
+| `OPENAI_MAX_OUTPUT_TOKENS` | 默认 `32768` | 按模型能力配置，需容纳单个分类的完整排序或遗漏补排结果 |
 | `OPENAI_TOKEN_LIMIT_FIELD` | 默认 `max_completion_tokens` | 服务需要旧参数时设为 `max_tokens` |
 
-模型须支持 Chat Completions、流式响应和 `response_format: { "type": "json_object" }`，并有足够上下文及输出额度容纳 3,000～4,000 词。兼容参数通过配置指定，不自动重发探测；SDK 自动重试已关闭。单次规划超时 10 分钟，输出被截断、词表有遗漏或重复时不保存，也不自动补词或请求修复。
+模型须支持 Chat Completions、流式响应和 `response_format: { "type": "json_object" }`，并有足够上下文及输出额度容纳 3,000～4,000 词。兼容参数通过配置指定，不自动重发探测；SDK 自动重试已关闭。每次模型调用沿用 10 分钟超时，整本规划默认 30 分钟。分类拼接后允许对遗漏词补排一次；输出截断、格式无效或最终仍不完整时不保存，不自动重发失败的模型请求。
 
-生产 Nginx 的 `/agent/` 代理需要关闭缓冲并允许长连接；参考 Proxy 仓库的 `deploy/nginx.conf`。服务端同时返回 `X-Accel-Buffering: no`。自动测试使用本地模拟模型验证 4,000 词一次完整输出；真实模型验收需要配置上述三个模型连接变量。
+生产 Nginx 的 `/agent/` 代理需要允许长连接，后台同步规划的读取超时须覆盖整本规划总超时；SSE 学习接口需要关闭缓冲，服务端返回 `X-Accel-Buffering: no`。自动测试使用本地模拟模型验证 4,000 词分阶段规划和完整保存；真实模型验收需要配置上述三个模型连接变量。
 
 更新时先备份持久 SQLite，再部署 Agent，最后部署 Web，使每日计划字段和准备接口先就绪。数据库补列、新建学习记录表在 Agent 启动时执行，请保留原有 SQLite 文件。单词学习内容被模型截断时，调整输出预算后重试该词。Agent 和 Web 须同时更新以支持 readyToStudy 和逐词准备接口。
 

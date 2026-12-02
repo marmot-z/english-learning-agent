@@ -1,25 +1,32 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { RouteOutputProgress, validateRoute } from '../src/modules/learning-route/output.js';
+import { parseRouteOutline, parseTopicIds, validateRoute } from '../src/modules/learning-route/output.js';
 
-test('streaming presentation handles every character boundary, escapes and partial numbers', () => {
-  const text = '{"rationale":"先学\\u57fa础词\\n再学\\"场景\\"词，topicIds: [99] 😀","topicIds":[12345,6,789]}';
-  const parser = new RouteOutputProgress();
-  let rationale = '';
+test('outline validates ordered categories and limits summaries by Unicode code points', () => {
+  const category = { name: '基础', description: '核心表达', orderingRule: '由简到难' };
+  const result = parseRouteOutline({ rationale: '😀'.repeat(101), categories: [category] });
+  assert.deepEqual(result.categories, [category]);
+  assert.equal([...result.rationale].length, 100);
+  assert.ok(result.rationale.endsWith('…'));
+  assert.equal(parseRouteOutline({ rationale: '学'.repeat(100), categories: [category] }).rationale.length, 100);
 
-  for (const char of text) {
-    rationale += parser.push(char);
+  for (const value of [
+    { rationale: '', categories: [category] },
+    { rationale: '路线', categories: [] },
+    { rationale: '路线', categories: [{ ...category, orderingRule: '' }] },
+    { rationale: '路线', categories: [{ ...category, name: '' }] },
+  ]) {
+    assert.throws(() => parseRouteOutline(value));
   }
+});
 
-  assert.equal(rationale, JSON.parse(text).rationale);
-  assert.equal(parser.count, 3);
-  const reversed = new RouteOutputProgress();
-  assert.equal(reversed.push('{"topicIds":[12'), '');
-  assert.equal(reversed.count, 0);
-  assert.equal(reversed.push('345,'), '');
-  assert.equal(reversed.count, 1);
-  assert.equal(reversed.push('6],"rationale":"理由"}'), '理由');
-  assert.equal(reversed.count, 2);
+test('category parsing permits empty selections and repeats but rejects invalid or foreign IDs', () => {
+  assert.deepEqual(parseTopicIds({ topicIds: [] }, new Set([1, 2])), []);
+  assert.deepEqual(parseTopicIds({ topicIds: [1, 1] }, new Set([1, 2])), [1, 1]);
+
+  for (const topicIds of [[3], ['1'], [1.5], [0], [-1]]) {
+    assert.throws(() => parseTopicIds({ topicIds }, new Set([1, 2])));
+  }
 });
 
 test('route validation requires a nonempty rationale and exactly the full set of IDs', () => {

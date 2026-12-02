@@ -51,7 +51,7 @@ function fixture(t: TestContext, wordCount = 1, audio = true) {
   const database = new DatabaseSync(filename);
   repositories.profiles.selectBook(1, 77, '学习小结');
   const words = Array.from({ length: wordCount }, (_, index) => preparedWord(index + 11, audio));
-  repositories.profiles.saveLearningRoute(1, 77, 1, '路线', words.map((word) => word.topicId));
+  repositories.books.save({ bookId: 77, name: '词书77', introduction: '学习小结' }, { rationale: '路线', topicIds: words.map((word) => word.topicId) });
   const profile = repositories.profiles.find(1);
   assert.ok(profile);
   const preparing = repositories.sessions.start(1, profile);

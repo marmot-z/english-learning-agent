@@ -286,7 +286,7 @@ export function createHelperClient(baseUrl: URL) {
             metadata.set(keyOf(topic_key), {
               topicId: topic_key.topic_id,
               word,
-              meanCn: mean_cn?.trim() ?? '',
+              means: mean_cn?.trim() ?? '',
             });
           }
 

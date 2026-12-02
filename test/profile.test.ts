@@ -106,7 +106,7 @@ async function fixture(t: TestContext) {
   };
 }
 
-test('selects, reloads and switches books with account isolation and an atomic reset', async (t) => {
+test('selects, reloads and switches books while retaining ignored legacy columns', async (t) => {
   const { request, database, helperState } = await fixture(t);
   const first = {
     code: 200,
@@ -178,8 +178,8 @@ test('selects, reloads and switches books with account isolation and an atomic r
   assert.ok(updated);
   assert.equal(updated.book_id, 102);
   assert.equal(updated.book_introduction, '第二本书的介绍');
-  assert.equal(updated.learning_route, null);
-  assert.equal(updated.word_order, null);
+  assert.equal(updated.learning_route, '旧路线');
+  assert.equal(updated.word_order, '[30, 20]');
   assert.equal(updated.last_learning_date, '2026-11-20');
   assert.equal(updated.created_at, '2026-11-20T00:00:00.000Z');
   assert.notEqual(updated.updated_at, saved?.updated_at);

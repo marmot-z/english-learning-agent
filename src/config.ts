@@ -35,8 +35,14 @@ export function readServerConfig(environment: NodeJS.ProcessEnv = process.env, a
 
   const projectRoot = fileURLToPath(new URL('..', import.meta.url));
   const databasePath = resolve(projectRoot, environment.LEARNING_AGENT_DB_PATH?.trim() || '.data/learning-agent-web.sqlite');
+  const internalApiKey = environment.LEARNING_AGENT_INTERNAL_API_KEY?.trim();
+  const routeTimeoutMs = Number(environment.LEARNING_AGENT_ROUTE_TIMEOUT_MS ?? '1800000');
 
-  return { host, port, helperBaseUrl, databasePath };
+  if (!Number.isSafeInteger(routeTimeoutMs) || routeTimeoutMs < 1 || routeTimeoutMs > 2_147_483_647) {
+    throw new Error('LEARNING_AGENT_ROUTE_TIMEOUT_MS 必须是 1 到 2147483647 之间的整数。');
+  }
+
+  return { host, port, helperBaseUrl, databasePath, internalApiKey, routeTimeoutMs };
 }
 
 export interface GeneratorConfig {
