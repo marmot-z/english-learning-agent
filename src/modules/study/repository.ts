@@ -4,9 +4,11 @@ import type { PreparationSnapshot } from '../profile/types.js';
 import type { ProfileRepository } from '../profile/repository.js';
 import { inTransaction } from '../../infrastructure/database/transaction.js';
 import { RequestError } from '../../shared/request-error.js';
-import { applyStudyAction, currentWord, initializeWord, sessionSchema, validateAnswers } from './session.js';
-import type { GradeCommand, StudyAction, StudySession } from './session.js';
+import { applyStudyAction, currentWord, initializeWord, isClozeCommand, sessionSchema, validateAnswers } from './session.js';
+import type { GradingCommand, StudyAction, StudySession } from './session.js';
+import { cachedAiSchema, translationExercises } from '../words/content.js';
 import type { PreparedWord } from '../words/content.js';
+import { clozeGradesSchema } from './cloze.js';
 import { normalizeTranslationErrorSpans, translationGradesSchema } from './translation.js';
 
 export function createStudySessionRepository(
@@ -50,7 +52,7 @@ export function createStudySessionRepository(
     return session;
   }
 
-  function receipt(command: StudyAction | GradeCommand, current: StudySession): StudySession | null {
+  function receipt(command: StudyAction | GradingCommand, current: StudySession): StudySession | null {
     const row = database
       .prepare('SELECT request_json, status, result_json FROM user_agent_study_action WHERE session_id = ? AND action_id = ?')
       .get(command.sessionId, command.actionId);
@@ -77,13 +79,15 @@ export function createStudySessionRepository(
     return result;
   }
 
-  function assertVersion(session: StudySession, command: StudyAction | GradeCommand): void {
+  function assertVersion(session: StudySession, command: StudyAction | GradingCommand): void {
     if (session.revision !== command.expectedRevision) {
       throw new RequestError(409, '其他页面已更新学习进度，请重新加载');
     }
   }
 
-  function record(command: StudyAction | GradeCommand, session: StudySession, status: 'pending' | 'complete'): void {
+  function record(
+    command: StudyAction | GradingCommand, session: StudySession, status: 'pending' | 'complete', actionTopicId: number,
+  ): void {
     database
       .prepare('INSERT INTO user_agent_study_action (session_id, action_id, request_json, status, result_json) VALUES (?, ?, ?, ?, ?)')
       .run(
@@ -91,7 +95,7 @@ export function createStudySessionRepository(
         command.actionId,
         JSON.stringify(command),
         status,
-        status === 'complete' ? JSON.stringify({ ...session, words: [] }) : null,
+        status === 'complete' ? JSON.stringify({ ...session, words: [], actionTopicId }) : null,
       );
   }
 
@@ -160,7 +164,34 @@ export function createStudySessionRepository(
             .all(userId, snapshot.bookId)
             .map((row) => row.topic_id),
         );
-        const topicIds = [...new Set(snapshot.wordOrder ?? [])].filter((id) => !learned.has(id)).slice(0, snapshot.dailyNew);
+        const newTopicIds = [...new Set(snapshot.wordOrder ?? [])].filter((id) => !learned.has(id)).slice(0, snapshot.dailyNew);
+        const today = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString().slice(0, 10);
+        const cutoff = new Date(`${today}T00:00:00+08:00`).toISOString();
+        const reviewTopicIds: number[] = [];
+
+        if (snapshot.dailyReview > 0) {
+          const candidates = database.prepare(`SELECT topic_id, last_ai_content FROM user_agent_word_learning
+            WHERE user_id = ? AND book_id = ? AND learning_count > 0 AND updated_at < ?
+            ORDER BY updated_at ASC, topic_id ASC`).all(userId, snapshot.bookId, cutoff);
+
+          for (const row of candidates) {
+            try {
+              const source: unknown = typeof row.last_ai_content === 'string' ? JSON.parse(row.last_ai_content) : null;
+
+              if (cachedAiSchema.safeParse(source).success && typeof row.topic_id === 'number') {
+                reviewTopicIds.push(row.topic_id);
+              }
+            } catch {
+              // Invalid historical content cannot provide the original collocations.
+            }
+
+            if (reviewTopicIds.length >= snapshot.dailyReview) {
+              break;
+            }
+          }
+        }
+
+        const topicIds = [...reviewTopicIds, ...newTopicIds];
 
         if (!topicIds.length) {
           return null;
@@ -174,6 +205,9 @@ export function createStudySessionRepository(
           lastActionId: null,
           status: 'preparing',
           topicIds,
+          reviewTopicIds,
+          clozeAnswers: {},
+          clozeGrades: [],
           words: [],
           currentIndex: 0,
           stage: 'basic',
@@ -299,7 +333,7 @@ export function createStudySessionRepository(
         session.lastActionId = command.actionId;
         const updatedAt = new Date().toISOString();
         persist(session, updatedAt);
-        record(command, session, 'complete');
+        record(command, session, 'complete', topicId);
 
         if (session.status === 'completed') {
           options.onCompleted?.(session, updatedAt);
@@ -309,7 +343,7 @@ export function createStudySessionRepository(
       });
     },
 
-    beginGrade(userId: number, command: GradeCommand): { replay: boolean; session: StudySession } {
+    beginGrade(userId: number, command: GradingCommand): { replay: boolean; session: StudySession } {
       return transaction(() => {
         const session = owned(userId, command.sessionId);
         assertBook(userId, session.bookId, command.bookRevision);
@@ -322,31 +356,81 @@ export function createStudySessionRepository(
         assertVersion(session, command);
         const word = currentWord(session);
 
-        if (session.grading || !['translation', 'feedback'].includes(session.stage)) {
-          throw new RequestError(409, '当前无法提交翻译，请重新加载');
+        if (isClozeCommand(command)) {
+          const exercises = word.reviewContent?.clozeExercises;
+
+          if (session.grading || session.stage !== 'cloze' || !exercises) {
+            throw new RequestError(409, '当前无法提交填空，请重新加载');
+          }
+
+          if (Object.keys(command.answers).length !== exercises.length || exercises.some((item) =>
+            command.answers[item.collocationId]?.length !== item.answers.length ||
+            command.answers[item.collocationId]?.some((answer) => !answer.trim()))) {
+            throw new RequestError(400, '请填写全部空位后一起提交');
+          }
+
+          session.clozeAnswers = command.answers;
+          session.clozeGrades = [];
+        } else {
+          if (session.grading || !['translation', 'feedback'].includes(session.stage)) {
+            throw new RequestError(409, '当前无法提交翻译，请重新加载');
+          }
+
+          validateAnswers(word, command.answers);
+          session.translations = command.answers;
+          session.grades = [];
+          session.stage = 'translation';
         }
 
-        validateAnswers(word, command.answers);
-        session.translations = command.answers;
-        session.grades = [];
-        session.stage = 'translation';
         session.grading = true;
         session.revision++;
         session.lastActionId = command.actionId;
         persist(session);
-        record(command, session, 'pending');
+        record(command, session, 'pending', word.topicId);
 
         return { replay: false, session };
       });
     },
 
-    finishGrade(userId: number, command: GradeCommand, revision: number, output: unknown): StudySession {
+    finishGrade(userId: number, command: GradingCommand, revision: number, output: unknown): StudySession {
       return transaction(() => {
         const session = owned(userId, command.sessionId);
         assertBook(userId, session.bookId, command.bookRevision);
+
+        if (isClozeCommand(command)) {
+          const parsed = clozeGradesSchema.safeParse(output);
+          const word = currentWord(session);
+          const exercises = word.reviewContent?.clozeExercises ?? [];
+          const ids = new Set(exercises.map((item) => item.collocationId));
+
+          if (!parsed.success || parsed.data.results.length !== ids.size ||
+            new Set(parsed.data.results.map((item) => item.collocationId)).size !== ids.size ||
+            parsed.data.results.some((item) => !ids.has(item.collocationId) || (!item.correct && !item.feedback.trim()))) {
+            throw new RequestError(502, 'AI 填空批改内容缺失、重复或格式无效，请重试');
+          }
+
+          if (!session.grading || session.stage !== 'cloze' || session.revision !== revision) {
+            throw new RequestError(409, '批改进度已变化，请重新加载');
+          }
+
+          session.clozeGrades = exercises.flatMap((exercise) => parsed.data.results
+            .filter((item) => item.collocationId === exercise.collocationId)
+            .map((item) => ({ ...item, feedback: item.correct ? '' : item.feedback })));
+          addErrors(userId, session.bookId, word.topicId, session.clozeGrades.filter((item) => !item.correct).length);
+          session.grading = false;
+          session.stage = 'cloze_feedback';
+          session.revision++;
+          persist(session);
+          database.prepare(`UPDATE user_agent_study_action SET status = 'complete', result_json = ?
+            WHERE session_id = ? AND action_id = ? AND status = 'pending'`)
+            .run(JSON.stringify({ ...session, words: [], actionTopicId: word.topicId }), session.id, command.actionId);
+
+          return session;
+        }
+
         const parsed = translationGradesSchema.safeParse(output);
         const word = currentWord(session);
-        const ids = new Set(word.aiContent.exercises.map((item) => item.collocationId));
+        const ids = new Set(translationExercises(word).map((item) => item.collocationId));
 
         if (
           !parsed.success ||
@@ -361,7 +445,7 @@ export function createStudySessionRepository(
           throw new RequestError(409, '批改进度已变化，请重新加载');
         }
 
-        session.grades = word.aiContent.exercises.flatMap((exercise) =>
+        session.grades = translationExercises(word).flatMap((exercise) =>
           parsed.data.results.filter((item) => item.collocationId === exercise.collocationId).map((item) => ({
             ...item,
             errorSpans: item.grade === 'perfect' ? [] :
@@ -382,13 +466,13 @@ export function createStudySessionRepository(
           .prepare(
             "UPDATE user_agent_study_action SET status = 'complete', result_json = ? WHERE session_id = ? AND action_id = ? AND status = 'pending'",
           )
-          .run(JSON.stringify({ ...session, words: [] }), session.id, command.actionId);
+          .run(JSON.stringify({ ...session, words: [], actionTopicId: word.topicId }), session.id, command.actionId);
 
         return session;
       });
     },
 
-    cancelGrade(userId: number, command: GradeCommand): void {
+    cancelGrade(userId: number, command: GradingCommand): void {
       transaction(() => {
         const row = database
           .prepare('SELECT status FROM user_agent_study_action WHERE session_id = ? AND action_id = ?')

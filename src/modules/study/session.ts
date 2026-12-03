@@ -1,7 +1,9 @@
 import { randomInt } from 'node:crypto';
 import { z } from 'zod';
 import { RequestError } from '../../shared/request-error.js';
-import { aiContentSchema, wordDetailsSchema } from '../words/content.js';
+import { aiContentSchema, wordDetailsSchema, translationExercises } from '../words/content.js';
+import { reviewContentSchema } from '../words/review.js';
+import { clozeAnswersSchema, clozeGradesSchema } from './cloze.js';
 import type { PreparedWord } from '../words/content.js';
 import { translationGradeSchema } from './translation.js';
 
@@ -13,9 +15,20 @@ export const sessionSchema = z.object({
   lastActionId: z.string().nullable().default(null),
   status: z.enum(['preparing', 'learning', 'completed']),
   topicIds: z.array(z.number().int().positive()),
-  words: z.array(z.object({ topicId: z.number().int().positive(), details: wordDetailsSchema, aiContent: aiContentSchema })),
+  reviewTopicIds: z.array(z.number().int().positive()).default([]),
+  clozeAnswers: clozeAnswersSchema.default({}),
+  clozeGrades: z.array(clozeGradesSchema.shape.results.element).max(3).default([]),
+  words: z.array(z.object({
+    topicId: z.number().int().positive(),
+    details: wordDetailsSchema,
+    aiContent: aiContentSchema,
+    reviewContent: reviewContentSchema.optional(),
+  })),
   currentIndex: z.number().int().nonnegative(),
-  stage: z.enum(['basic', 'collocations', 'spelling', 'translation', 'feedback', 'listening', 'completed']),
+  stage: z.enum([
+    'basic', 'collocations', 'spelling', 'translation', 'feedback', 'listening',
+    'cloze', 'cloze_feedback', 'review_usage', 'completed',
+  ]),
   collocationIndex: z.number().int().nonnegative(),
   spelling: z.string(),
   translations: z.record(z.string(), z.string()),
@@ -45,7 +58,10 @@ export const commandContext = z.object({
 const answersSchema = z.record(z.string().min(1).max(100), z.string().max(2000)).refine((value) => Object.keys(value).length <= 3);
 export const actionSchema = commandContext.and(
   z.discriminatedUnion('type', [
-    z.object({ type: z.literal('save_draft'), spelling: z.string().max(200), translations: answersSchema }),
+    z.object({
+      type: z.literal('save_draft'), spelling: z.string().max(200),
+      translations: answersSchema, clozeAnswers: clozeAnswersSchema.optional(),
+    }),
     z.object({ type: z.literal('hint'), collocationId: z.string().max(100).optional() }),
     z.object({ type: z.literal('next') }),
     z.object({ type: z.literal('previous') }),
@@ -57,6 +73,13 @@ export const actionSchema = commandContext.and(
 export const gradeCommandSchema = commandContext.extend({ answers: answersSchema });
 export type StudyAction = z.infer<typeof actionSchema>;
 export type GradeCommand = z.infer<typeof gradeCommandSchema>;
+export const clozeCommandSchema = commandContext.extend({ type: z.literal('grade_cloze'), answers: clozeAnswersSchema });
+export type ClozeCommand = z.infer<typeof clozeCommandSchema>;
+export type GradingCommand = GradeCommand | ClozeCommand;
+
+export function isClozeCommand(command: GradingCommand): command is ClozeCommand {
+  return 'type' in command && command.type === 'grade_cloze';
+}
 
 export function spellingMask(word: string): string {
   const letters = [...word];
@@ -136,16 +159,25 @@ export function initializeWord(session: StudySession): void {
   const word = session.words[session.currentIndex];
   session.collocationIndex = 0;
   session.spelling = '';
-  session.translations = Object.fromEntries(word?.aiContent.exercises.map((item) => [item.collocationId, '']) ?? []);
+  session.translations = Object.fromEntries(word ? translationExercises(word).map((item) => [item.collocationId, '']) : []);
+  session.clozeAnswers = Object.fromEntries(
+    word?.reviewContent?.clozeExercises.map((item) => [item.collocationId, item.answers.map(() => '')]) ?? [],
+  );
+  session.clozeGrades = [];
   session.spellingHint = false;
   session.translationHints = [];
   session.spellingMask = word ? spellingMask(word.details.word) : '';
   session.grades = [];
   session.grading = false;
   session.lastAnswer = null;
-  session.listening = word ? createListening(word) : null;
+  session.listening = word && !word.reviewContent ? createListening(word) : null;
   const completed = session.currentIndex >= session.topicIds.length;
   session.stage = completed ? 'completed' : 'basic';
+
+  if (!completed && word?.reviewContent) {
+    session.stage = 'spelling';
+  }
+
   session.status = completed ? 'completed' : word ? 'learning' : 'preparing';
 }
 
@@ -160,7 +192,7 @@ export function currentWord(session: StudySession): PreparedWord {
 }
 
 export function validateAnswers(word: PreparedWord, answers: Record<string, string>): void {
-  const exercises = word.aiContent.exercises;
+  const exercises = translationExercises(word);
 
   if (Object.keys(answers).length !== exercises.length || exercises.some((item) => !answers[item.collocationId]?.trim())) {
     throw new RequestError(400, '请填写全部翻译句子后一起提交');
@@ -184,24 +216,34 @@ export function applyStudyAction(session: StudySession, action: StudyAction): { 
 
   switch (action.type) {
     case 'save_draft': {
-      if (!['spelling', 'translation', 'feedback'].includes(session.stage)) {
+      if (!['spelling', 'translation', 'feedback', 'cloze'].includes(session.stage)) {
         throw invalid();
       }
 
-      const ids = new Set(word.aiContent.exercises.map((item) => item.collocationId));
+      const ids = new Set(translationExercises(word).map((item) => item.collocationId));
 
       if (Object.keys(action.translations).some((id) => !ids.has(id))) {
         throw new RequestError(400, '翻译题目不匹配');
       }
 
-      if (session.stage === 'spelling') {
+      if (session.stage === 'cloze') {
+        const exercises = word.reviewContent?.clozeExercises ?? [];
+        const answers = action.clozeAnswers ?? {};
+
+        if (Object.keys(answers).some((id) => !exercises.some((item) => item.collocationId === id)) ||
+          exercises.some((item) => answers[item.collocationId]?.length !== item.answers.length)) {
+          throw new RequestError(400, '填空题目不匹配');
+        }
+
+        session.clozeAnswers = answers;
+      } else if (session.stage === 'spelling') {
         session.spelling = action.spelling;
       } else {
-        const changed = word.aiContent.exercises.some(
+        const changed = translationExercises(word).some(
           (item) => (action.translations[item.collocationId] ?? '') !== session.translations[item.collocationId],
         );
         session.translations = Object.fromEntries(
-          word.aiContent.exercises.map((item) => [item.collocationId, action.translations[item.collocationId] ?? '']),
+          translationExercises(word).map((item) => [item.collocationId, action.translations[item.collocationId] ?? '']),
         );
 
         if (changed) {
@@ -220,7 +262,7 @@ export function applyStudyAction(session: StudySession, action: StudyAction): { 
         session.lastAnswer = null;
       } else if (
         ['translation', 'feedback'].includes(session.stage) &&
-        word.aiContent.exercises.some((item) => item.collocationId === action.collocationId)
+        translationExercises(word).some((item) => item.collocationId === action.collocationId)
       ) {
         if (action.collocationId && !session.translationHints.includes(action.collocationId)) {
           session.translationHints.push(action.collocationId);
@@ -232,7 +274,7 @@ export function applyStudyAction(session: StudySession, action: StudyAction): { 
       break;
     }
     case 'previous': {
-      if (session.stage !== 'collocations' || session.collocationIndex === 0) {
+      if (!['collocations', 'review_usage'].includes(session.stage) || session.collocationIndex === 0) {
         throw invalid();
       }
 
@@ -243,14 +285,21 @@ export function applyStudyAction(session: StudySession, action: StudyAction): { 
     case 'next': {
       if (session.stage === 'basic') {
         session.stage = 'collocations';
-      } else if (session.stage === 'collocations') {
+      } else if (session.stage === 'cloze_feedback') {
+        session.collocationIndex = 0;
+        session.stage = session.clozeGrades.some((item) => !item.correct) ? 'review_usage' : 'translation';
+      } else if (session.stage === 'collocations' || session.stage === 'review_usage') {
         session.collocationIndex++;
 
         if (session.collocationIndex >= word.aiContent.collocations.length) {
-          session.stage = 'spelling';
+          session.stage = word.reviewContent ? 'translation' : 'spelling';
         }
-      } else if (session.stage === 'feedback' && session.grades.length === word.aiContent.exercises.length) {
-        session.stage = 'listening';
+      } else if (session.stage === 'feedback' && session.grades.length === translationExercises(word).length) {
+        if (word.reviewContent) {
+          finishWord();
+        } else {
+          session.stage = 'listening';
+        }
       } else {
         throw invalid();
       }
@@ -267,7 +316,7 @@ export function applyStudyAction(session: StudySession, action: StudyAction): { 
         if (session.spellingHint) {
           session.lastAnswer = 'correct';
         } else {
-          session.stage = 'translation';
+          session.stage = word.reviewContent ? 'cloze' : 'translation';
           session.lastAnswer = null;
         }
       } else {
@@ -307,7 +356,7 @@ export function applyStudyAction(session: StudySession, action: StudyAction): { 
       session.skips.push({ topicId: word.topicId, stage: session.stage, reason: action.reason });
 
       if (session.stage === 'spelling') {
-        session.stage = 'translation';
+        session.stage = word.reviewContent ? 'cloze' : 'translation';
       } else {
         finishWord();
       }

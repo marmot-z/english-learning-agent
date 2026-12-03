@@ -4,6 +4,7 @@ import type { LearningTasks } from '../learning-tasks.js';
 import type { Profile } from '../profile/types.js';
 import { RequestError } from '../../shared/request-error.js';
 import { prepareWord, prepareWords } from './preparation.js';
+import type { ReviewGenerator } from './review.js';
 import type { PreparationUpdate, PreparationResult, PreparedWord, WordGenerator } from './content.js';
 
 export type PreparationInput = { bookId: number; bookRevision: number } |
@@ -13,7 +14,8 @@ export type PreparationEvent = PreparationUpdate | ({ type: 'done' } & Preparati
 
 export function createPreparationService(
   repositories: Repositories, helper: HelperClient, tasks: LearningTasks,
-  generateWords: WordGenerator, options: { preparationTimeoutMs?: number },
+  generateWords: WordGenerator,
+  options: { preparationTimeoutMs?: number; reviewGenerator?: ReviewGenerator },
 ) {
   const { activePreparations, assertPreparationAvailable } = tasks;
 
@@ -54,6 +56,7 @@ export function createPreparationService(
         repositories,
         helper,
         generate: generateWords,
+        generateReview: options.reviewGenerator,
         signal: controller.signal,
         sessionId,
         topicId,
@@ -136,6 +139,7 @@ export function createPreparationService(
               repositories,
               helper,
               generate: generateWords,
+              generateReview: options.reviewGenerator,
               signal,
               onUpdate,
               prepareTarget: (sessionId, targetId) => sharedWordPreparation(signal, token, userId, profile, sessionId, targetId, onUpdate),

@@ -118,6 +118,10 @@ export function createStudySummaryRepository(database: DatabaseSync) {
         throw new RequestError(409, '本批学习尚未完成');
       }
 
+      if (session.topicIds.every((id) => session.reviewTopicIds.includes(id))) {
+        return;
+      }
+
       const actions = database.prepare(
         "SELECT action_id, request_json, result_json FROM user_agent_study_action WHERE session_id = ? AND status = 'complete'",
       ).all(session.id).map((action) => ({

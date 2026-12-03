@@ -38,6 +38,42 @@ export function parseStoredJson(value: unknown): unknown {
 }
 
 export function buildStudySummary(session: StudySession, completedAt: string, actions: StoredSummaryAction[]): StudySummary {
+  if (session.reviewTopicIds.length) {
+    const reviewIds = new Set(session.reviewTopicIds);
+    const projected = {
+      ...session,
+      reviewTopicIds: [],
+      topicIds: session.topicIds.filter((id) => !reviewIds.has(id)),
+      words: session.words.filter((word) => !reviewIds.has(word.topicId)),
+      skips: session.skips.filter((item) => !reviewIds.has(item.topicId)),
+      currentIndex: session.currentIndex - session.reviewTopicIds.length,
+    };
+    const newActions = actions.flatMap((action) => {
+      const raw = parseStoredJson(action.resultJson);
+
+      if (!raw || typeof raw !== 'object' || !('actionTopicId' in raw) ||
+        typeof raw.actionTopicId !== 'number') {
+        return [{ ...action, resultJson: null }];
+      }
+
+      if (reviewIds.has(raw.actionTopicId)) {
+        return [];
+      }
+
+      const result = receiptSchema.safeParse(raw);
+
+      if (!result.success) {
+        return [action];
+      }
+
+      return [{ ...action, resultJson: JSON.stringify({
+        ...result.data, currentIndex: result.data.currentIndex - session.reviewTopicIds.length,
+      }) }];
+    });
+
+    return buildStudySummary(projected, completedAt, newActions);
+  }
+
   const words: SummaryWord[] = session.words.map((word) => {
     const spellingSkip = session.skips.find((item) => item.topicId === word.topicId && item.stage === 'spelling');
     const listeningSkip = session.skips.find((item) => item.topicId === word.topicId && item.stage === 'listening');

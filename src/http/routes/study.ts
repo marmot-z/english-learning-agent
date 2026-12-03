@@ -1,5 +1,5 @@
 import type { StudyService } from '../../modules/study/service.js';
-import { actionSchema, gradeCommandSchema } from '../../modules/study/session.js';
+import { actionSchema, gradeCommandSchema, clozeCommandSchema } from '../../modules/study/session.js';
 import { RequestError } from '../../shared/request-error.js';
 import { sendJson } from '../response.js';
 import { streamEvents } from '../sse.js';
@@ -33,14 +33,15 @@ export function studyRoutes(service: StudyService, heartbeatMs?: number): HttpRo
     },
     {
       method: 'POST',
-      matches: (path) => path === `${profilePath}/study-session/grade-translation`,
+      matches: (path) => path === `${profilePath}/study-session/grade-translation` ||
+        path === `${profilePath}/study-session/grade-cloze`,
       body: { limit: 32768 },
-      prepare: ({ response, body }) => {
+      prepare: ({ response, body, path }) => {
         return async ({ userId }) => {
-          const command = gradeCommandSchema.safeParse(body);
+          const command = path.endsWith('/grade-cloze') ? clozeCommandSchema.safeParse(body) : gradeCommandSchema.safeParse(body);
 
           if (!command.success) {
-            throw new RequestError(400, '翻译提交格式无效');
+            throw new RequestError(400, '批改提交格式无效');
           }
 
           if (response.destroyed) {

@@ -1,5 +1,6 @@
 import { createJsonGenerator } from '../../infrastructure/ai/client.js';
 import type { GeneratorConfig } from '../../config.js';
+import { translationExercises } from '../words/content.js';
 import type { PreparedWord } from '../words/content.js';
 
 export type TranslationGrader = (word: PreparedWord, answers: Record<string, string>, signal: AbortSignal) => Promise<unknown>;
@@ -28,7 +29,7 @@ export function createTranslationGrader(config?: GeneratorConfig): TranslationGr
         topicId: word.topicId,
         word: word.details.word,
         commonMeanings: word.aiContent.commonMeanings,
-        exercises: word.aiContent.exercises.map((exercise) => ({ ...exercise, answer: answers[exercise.collocationId] })),
+        exercises: translationExercises(word).map((exercise) => ({ ...exercise, answer: answers[exercise.collocationId] })),
       },
       signal,
     );

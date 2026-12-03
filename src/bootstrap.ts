@@ -17,6 +17,8 @@ import { createSummaryService } from './modules/summary/service.js';
 import { createRoutePlanner } from './modules/learning-route/planner.js';
 import type { RoutePlanner } from './modules/learning-route/types.js';
 import { createWordGenerator } from './modules/words/generator.js';
+import type { ReviewGenerator } from './modules/words/review.js';
+import type { ClozeGrader } from './modules/study/cloze.js';
 import type { WordGenerator } from './modules/words/content.js';
 import { createTranslationGrader } from './modules/study/translation-grader.js';
 import type { TranslationGrader } from './modules/study/translation-grader.js';
@@ -35,6 +37,8 @@ export interface AgentServerOptions {
   routeTimeoutMs?: number;
   heartbeatMs?: number;
   wordGenerator?: WordGenerator;
+  reviewGenerator?: ReviewGenerator;
+  clozeGrader?: ClozeGrader;
   preparationTimeoutMs?: number;
   translationGrader?: TranslationGrader;
   gradingTimeoutMs?: number;

@@ -4,6 +4,9 @@ import type { Repositories } from '../repositories.js';
 import type { PreparationSnapshot } from '../profile/types.js';
 import { RequestError } from '../../shared/request-error.js';
 import { aiContentSchema, cachedAiSchema, wordDetailsSchema } from './content.js';
+import { validateReviewContent } from './review.js';
+import { createReviewGenerator } from './review-generator.js';
+import type { ReviewContent, ReviewGenerator } from './review.js';
 import type { PreparationResult, PreparationUpdate, PreparedWord, TopicKey, WordGenerator } from './content.js';
 
 const keyOf = (key: TopicKey) => `${key.topic_id}:${key.word_level_id}:${key.tag_id}`;
@@ -15,6 +18,7 @@ interface PreparationInput {
   repositories: Pick<Repositories, 'profiles' | 'words' | 'sessions'>;
   helper: HelperClient;
   generate: WordGenerator;
+  generateReview?: ReviewGenerator;
   signal: AbortSignal;
   onUpdate: (event: PreparationUpdate) => void;
 }
@@ -33,6 +37,51 @@ export async function prepareWord(input: PreparationInput & { sessionId: string;
     onUpdate({ type: 'word_ready', word: existing });
 
     return existing;
+  }
+
+  if (session.reviewTopicIds.includes(topicId)) {
+    const cached = repositories.words.findWord(userId, snapshot.bookId, topicId);
+    const source = cachedAiSchema.safeParse(cached.ai);
+
+    if (!source.success) {
+      throw new RequestError(502, '原学习内容无法读取，请重新准备');
+    }
+
+    onUpdate({ type: 'progress', stage: 'loading_details', completed: 0, total: 1 });
+    const parsed = wordDetailsSchema.safeParse(cached.details);
+    let details = parsed.success && parsed.data.topicId === topicId ? parsed.data : null;
+
+    if (!details) {
+      const roadmap = await helper.getRoadmap(token, snapshot.bookId, signal);
+      assertCurrent();
+      const matches = roadmap.filter((item) => item.topic_id === topicId);
+      const key = matches[0];
+
+      if (!key || matches.some((item) => keyOf(item) !== keyOf(key))) {
+        throw new RequestError(502, '复习单词缺少唯一的词书资料');
+      }
+
+      details = await helper.getWordDetails(token, key, signal);
+      assertCurrent();
+    }
+
+    onUpdate({ type: 'progress', stage: 'generating', completed: 0, total: 1 });
+    const generated = await (input.generateReview ?? createReviewGenerator())(details, source.data.content, signal);
+    assertCurrent();
+    let reviewContent: ReviewContent;
+
+    try {
+      reviewContent = validateReviewContent(generated, source.data.content);
+    } catch {
+      throw new RequestError(502, 'AI 复习素材缺失、重复或格式无效，请重试');
+    }
+
+    const word: PreparedWord = { topicId, details, aiContent: source.data.content, reviewContent };
+    repositories.sessions.savePreparedWord(userId, snapshot, sessionId, word);
+    onUpdate({ type: 'progress', stage: 'saving', completed: 1, total: 1 });
+    onUpdate({ type: 'word_ready', word });
+
+    return word;
   }
 
   onUpdate({ type: 'progress', stage: 'loading_details', completed: 0, total: 1 });

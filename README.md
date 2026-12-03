@@ -37,6 +37,8 @@ src/
 
 `openRepositories` 使用同一连接创建词书、档案、单词、会话和小结仓储，建表升级后恢复中断任务。会话完成的计数、日期、状态、提交回执和小结记录仍处于同一个事务中。构造单个仓储不会重置运行中的任务。
 
+数据库的完整 DDL 统一维护在 [`src/infrastructure/database/schema.sql`](src/infrastructure/database/schema.sql)，包含全部 6 张业务表、字段中文注释及 3 个显式索引；兼容保留的旧字段会注明当前使用状态。启动迁移直接读取此文件，旧库补列继续由 `migrations.ts` 处理。`npm run build` 会将 SQL 原样复制到 `dist/infrastructure/database/schema.sql`，部署时需保留完整 `dist/` 目录。调整表结构时更新该 SQL，并为已有数据库补充相应迁移逻辑。
+
 后台路线规划和 SSE 翻译批改随连接关闭取消；单词准备共享目标任务，最后一个订阅者退出才取消；小结评分与建议独立执行，页面离开后继续生成并缓存。学习任务状态按应用实例隔离，换书取消旧单词准备和批改任务，不影响词书共享路线的后台生成。
 
 测试保留在 `test/`，使用本地模拟 Proxy、模型与临时数据库。`npm run build` 会先清理旧 `dist/`，生成入口仍为 `dist/server.js`。
@@ -102,9 +104,9 @@ curl --fail-with-body --max-time 1860 -X POST \
 
 ## 准备学习单词
 
-“开始学习”创建或恢复本词书的固定学习批次，只准备当前第一个未完成单词的完整资源即可进入学习页。学习当前词时，Web 预加载紧邻下一词的资料和 AI 内容；切换时若资源未就绪则显示 loading，失败可原地重试。每次完成基础信息、搭配、拼写、翻译批改和例句听写，再学习下一个词。
+“开始学习”创建或恢复本词书的固定学习批次，只准备当前第一个未完成单词的完整资源即可进入学习页。学习当前词时，Web 预加载紧邻下一词的资料和 AI 内容；切换时若资源未就绪则显示 loading，失败可原地重试。新词依次完成基础信息、搭配、拼写、翻译批改和例句听写；复习词先于新词，按下述复习流程进行。
 
-- `GET /agent/profile` 增加 `dailyNew`、`dailyReview`。`PUT /agent/profile/plan` 接收 `{ "dailyNew": 10, "dailyReview": 5 }`，返回完整档案；两项须为非负安全整数，按账号保存，切换词书时沿用。复习数量暂不参与选词。
+- `GET /agent/profile` 增加 `dailyNew`、`dailyReview`。`PUT /agent/profile/plan` 接收 `{ "dailyNew": 10, "dailyReview": 5 }`，返回完整档案；两项须为非负安全整数，按账号保存，切换词书时沿用。两项分别作为每批新词和复习词的数量上限。
 - `POST /agent/profile/prepare-words` 接收 `{ "bookId": 123, "bookRevision": 1 }`，从词书共享路线的 `word_order` 按顺序取前 `dailyNew` 个未学词，只排除当前账号、当前词书中 `learning_count > 0` 的记录。不按日期锁定任务；剩余不足时返回实际数量，耗尽时返回空列表。尚无共享路线时先读取 roadmap，按 topicId 首次出现去重后使用原词书顺序，不保存为 AI 路线。
 - Agent 每次只加载 roadmap 和一个目标词的详情、听力选项，不继续准备后续词。roadmap 的 options topicId 会解析为拼写和中文释义，干扰词不创建学习记录；明确缺失的资源允许跳过对应环节，请求异常须重试。`/word/{topicId}` 的 `bookId` 使用 roadmap 条目的 `word_level_id`，同时传入 `tagId` 和 `channel=STUDY`。缺少音标、读音或例句允许预览，缺少有效拼写或 topic 不匹配则该词失败，不使用后续词替换。
 - 新表 `user_agent_word_learning` 以 `(user_id, book_id, topic_id)` 为主键，保存拼写、学习次数、错误次数、资料缓存 `word_details`、AI JSON `last_ai_content`、创建时间及更新时间。取得有效拼写后先保存资料和零次记录；补充内容保留原有次数和创建时间。资料和 AI 缓存均为 v2，带来源 TopicKey；旧缓存按需升级。媒体或选项补齐不会使输入词义未变的合格 AI 缓存失效。
@@ -113,13 +115,19 @@ curl --fail-with-body --max-time 1860 -X POST \
 
 - `POST /agent/profile/study-session/prepare-word` 接收 `{ "sessionId": "UUID", "bookRevision": 1, "topicId": 123 }`，服务端仅允许准备当前词或紧邻下一词，且当前词必须先就绪才能预取下一词。成功发送 `word_ready` 后以 `{ type: "done", sessionId, word }` 结束；失败发送 `error`，保留当前学习进度。
 
+复习选词仅限当前用户、当前词书 `learning_count > 0` 且 `updated_at` 早于北京时间今天零点的记录，按更新时间升序、topicId 升序取最多 `dailyReview` 个。有缺失或无效的 v2 `last_ai_content` 时顺延补选，不足则少选。`dailyNew = 0` 时仍可创建纯复习批次；已创建批次不重新选词。
+
+复习素材从原 AI 内容读取全部搭配和原句，每词一次模型调用同时生成每个搭配的填空题与新翻译题。`reviewContent.clozeExercises` 包含 `{ collocationId, chinese, parts, answers }`，`parts.length = answers.length + 1`；`reviewContent.exercises` 沿用翻译题结构。每道填空通常2个空，最多4个，每空仅一个单词；连续空位最多3个，须由可见英文单词打断，标点不算间隔。超过3个单词的搭配保留中间连接词或词组，例如 `_ _ to do _`，用明确中文和英文骨架限制填法。新生成素材校验这些数量与连续空位限制；既有会话快照仍可恢复。参考译文不得重复原教学例句、原翻译题或本次填空完整句子。复习只保存会话快照，不覆盖原 AI 缓存或更新逐词记录时间，也不获取听写干扰选项。
+
+复习阶段为 `spelling → cloze → cloze_feedback → translation → feedback`；填空有错时，在翻译之前插入 `review_usage`，依次回顾全部旧搭配后继续，不重做填空。填空全部作答后一次批改，正确题无批注，错误题展示中文批注和正确填法；忽略大小写并容忍复数／第三人称单数少写 s 等轻微变化，其余搭配错误判错，每道错误题累计一次。复习沿用拼写提示、独立拼写重试及音频异常跳过，翻译沿用原批改规则，查看翻译结果后直接完成本词。`reviewTopicIds` 为固定队列前缀；缺少该字段的旧会话按纯新词恢复。`save_draft` 支持 `clozeAnswers: { [collocationId]: string[] }`。
+
 准备接口返回 `text/event-stream`，每 10 秒发送心跳，每个目标词准备超时 10 分钟。Web 路径 `/agent/profile/*` 对应服务端 `/api/learning-agent/profile/*`。
 
 | SSE 事件 | 数据 |
 | --- | --- |
 | `selected` | `{ type, topicIds }`，固定本次选中的顺序 |
 | `progress` | `{ type, stage, completed, total }`，stage 为 `loading_details`、`generating`、`saving` |
-| `word_ready` | `{ type, word: { topicId, details, aiContent } }`，仅在校验及保存成功后发送 |
+| `word_ready` | `{ type, word: { topicId, details, aiContent, reviewContent? } }`，仅在校验及保存成功后发送 |
 | `word_error` | `{ type, topicId, message }`，初始化当前词失败，可重试该词 |
 | `done` | `{ type, sessionId, topicIds, succeeded, failed, complete, readyToStudy }`，仅初始接口；succeeded 为已准备前缀长度，failed 仅计本次尝试失败词数，complete 表示整批资源齐，readyToStudy 表示当前词可学习。空列表 complete=true、readyToStudy=false、sessionId=null |
 | `error` | `{ type, code, message }`，任务终止；冲突为 409，超时为 504 |
@@ -179,13 +187,14 @@ Nginx 将同域 `/agent/*` 映射到本服务的 `/api/learning-agent/*`，并�
 | `GET /agent/profile/study-session` | `{ bookRevision, session }`，当前未完成批次；没有未完成批次时返回最近完成批次，无记录则 null |
 | `POST /agent/profile/study-session/actions` | 公共字段 `sessionId, bookRevision, expectedRevision, actionId`；type 为 `save_draft / hint / previous / next / spell / listen / skip`，服务端判定阶段和答案，返回完整 session |
 | `POST /agent/profile/study-session/grade-translation` | 公共字段及 `answers: { [collocationId]: string }`；SSE `progress / done` 携带 session，`error` 携带 code/message，每十秒心跳，十分钟超时 |
+| `POST /agent/profile/study-session/grade-cloze` | 公共字段及 `type: "grade_cloze", answers: { [collocationId]: string[] }`，SSE、版本校验、超时和幂等回执同翻译批改；批改后结果固定 |
 
 学习动作/批改接口请求体上限 32 KiB，单题译文最多 2,000 字符；原档案接口保留 4 KiB 上限。所有接口从 access_token 验证账号，不接受客户端指定用户 ID。现有 `/api/learning-agent/*` 服务端映射保持一致。
 
 ## 学习结束小结
 
 - 小结按“这次学得怎么样 → 学习了什么 → 待提升的地方”展示。单词概要包含常见中文释义、固定搭配，以及拼写、翻译、例句听写的错误次数／作答总次数，不展示答题过程。翻译建议区保留必要的错句与纠正示例，其余同类句子折叠。
-- 完成最后一个单词时，在保存最终提交回执的同一事务内创建 `user_agent_learning_record`，以唯一 `session_id` 防止重复建档。记录包含用户、词书、新词与复习 topicId 列表、分数、评价、完整小结 JSON、学习完成时间和创建／更新时间。当前只选新词，复习列表为空；本次不扩展复习选词。
+- 完成最后一个单词时，在保存最终提交回执的同一事务内创建 `user_agent_learning_record`，以唯一 `session_id` 防止重复建档。记录包含用户、词书、新词与复习 topicId 列表、分数、评价、完整小结 JSON、学习完成时间和创建／更新时间。小结仅统计新词，复习列表保持为空；混合批次过滤复习动作并映射新词索引，纯复习批次不创建小结，完成后返回首页。
 - 本批事实从成功提交回执生成后冻结，不读取跨批次累计错误数，也不随后续 AI 生成时间改变学习完成时间。拼写、翻译、听写分别统计，零错误单词同样保留；失败的模型批改不算作答，重复 actionId 不重复计数。资源跳过不算错误。
 - 每份报告使用两次独立、并行的 AI 调用，沿用现有模型配置。两路均收到全部单词的错误次数、尝试次数、提示与跳过情况，以及所有 `pattern_only`、`incorrect` 翻译记录的题目、参考英文、提示、用户译文和批注；`perfect`、`acceptable` 不进入错误建议。
 - **评分与评价**返回 `{ "score": 85, "evaluation": "一句简短评价" }`，分数为 AI 给出的 0–100 整数，评价最多 120 字。额外参考同一用户跨词书、本次学习之前最近三条已有 AI 评分评价的记录；历史不足不虚构进步。生成成功前分数为空，分数与评价一起保存。

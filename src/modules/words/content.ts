@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { ReviewContent } from './review.js';
 
 const text = z.string().trim().min(1);
 
@@ -69,6 +70,11 @@ export interface PreparedWord {
   topicId: number;
   details: WordDetails;
   aiContent: AiContent;
+  reviewContent?: ReviewContent;
+}
+
+export function translationExercises(word: PreparedWord): AiContent['exercises'] {
+  return word.reviewContent?.exercises ?? word.aiContent.exercises;
 }
 
 export interface PreparationResult {
