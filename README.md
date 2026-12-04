@@ -117,9 +117,9 @@ curl --fail-with-body --max-time 1860 -X POST \
 
 复习选词仅限当前用户、当前词书 `learning_count > 0` 且 `updated_at` 早于北京时间今天零点的记录，按更新时间升序、topicId 升序取最多 `dailyReview` 个。有缺失或无效的 v2 `last_ai_content` 时顺延补选，不足则少选。`dailyNew = 0` 时仍可创建纯复习批次；已创建批次不重新选词。
 
-复习素材从原 AI 内容读取全部搭配和原句，每词一次模型调用同时生成每个搭配的填空题与新翻译题。`reviewContent.clozeExercises` 包含 `{ collocationId, chinese, parts, answers }`，`parts.length = answers.length + 1`；`reviewContent.exercises` 沿用翻译题结构。每道填空通常2个空，最多4个，每空仅一个单词；连续空位最多3个，须由可见英文单词打断，标点不算间隔。超过3个单词的搭配保留中间连接词或词组，例如 `_ _ to do _`，用明确中文和英文骨架限制填法。新生成素材校验这些数量与连续空位限制；既有会话快照仍可恢复。参考译文不得重复原教学例句、原翻译题或本次填空完整句子。复习只保存会话快照，不覆盖原 AI 缓存或更新逐词记录时间，也不获取听写干扰选项。
+复习素材从原 AI 内容读取全部搭配和原句，每词一次模型调用，仅生成每个搭配的填空题和正确答案。`reviewContent.clozeExercises` 包含 `{ collocationId, chinese, parts, answers }`，`parts.length = answers.length + 1`。每道填空通常2个空，最多4个，每空仅一个单词；连续空位最多3个，须由可见英文单词打断，标点不算间隔。超过3个单词的搭配保留中间连接词或词组，例如 `_ _ to do _`，用明确中文和英文骨架限制填法。新生成素材校验这些数量与连续空位限制；既有会话快照中的复习翻译题字段允许读取并忽略。复习只保存会话快照，不覆盖原 AI 缓存或更新逐词记录时间，也不获取听写干扰选项。
 
-复习阶段为 `spelling → cloze → cloze_feedback → translation → feedback`；填空有错时，在翻译之前插入 `review_usage`，依次回顾全部旧搭配后继续，不重做填空。填空全部作答后一次批改，正确题无批注，错误题展示中文批注和正确填法；忽略大小写并容忍复数／第三人称单数少写 s 等轻微变化，其余搭配错误判错，每道错误题累计一次。复习沿用拼写提示、独立拼写重试及音频异常跳过，翻译沿用原批改规则，查看翻译结果后直接完成本词。`reviewTopicIds` 为固定队列前缀；缺少该字段的旧会话按纯新词恢复。`save_draft` 支持 `clozeAnswers: { [collocationId]: string[] }`。
+复习阶段为 `spelling → cloze → cloze_feedback`；查看结果后确认完成本词，进入下一词或结束批次，不要求填错后重做。填空全部作答后，通过现有 `grade-cloze` SSE 接口由服务端程序逐空校验，不调用 AI 批改。比较双方均转小写并删除所有非 `a–z` 字符；归一化后为空的输入判错，不容忍缺少复数／第三人称单数 s、拼写错误或同义替换。一题所有空位一致才正确，正确题无批注，错误题展示程序生成的错空说明和正确填法，每道错误题累计一次。复习沿用拼写提示、独立拼写重试及音频异常跳过。服务启动时，未完成旧复习会话的 `review_usage`、`translation`、`feedback` 阶段恢复到已保存的填空结果页；缺少完整结果时返回填空，保留输入，不追溯更改历史统计。复习会话清除旧翻译草稿并更新版本，防止旧页面覆盖进度。`reviewTopicIds` 为固定队列前缀；缺少该字段的旧会话按纯新词恢复。`save_draft` 支持 `clozeAnswers: { [collocationId]: string[] }`。
 
 准备接口返回 `text/event-stream`，每 10 秒发送心跳，每个目标词准备超时 10 分钟。Web 路径 `/agent/profile/*` 对应服务端 `/api/learning-agent/profile/*`。
 

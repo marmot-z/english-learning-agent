@@ -4,7 +4,9 @@ import type { PreparationSnapshot } from '../profile/types.js';
 import type { ProfileRepository } from '../profile/repository.js';
 import { inTransaction } from '../../infrastructure/database/transaction.js';
 import { RequestError } from '../../shared/request-error.js';
-import { applyStudyAction, currentWord, initializeWord, isClozeCommand, sessionSchema, validateAnswers } from './session.js';
+import {
+  applyStudyAction, currentWord, initializeWord, isClozeCommand, recoverLegacyReviewStage, sessionSchema, validateAnswers,
+} from './session.js';
 import type { GradingCommand, StudyAction, StudySession } from './session.js';
 import { cachedAiSchema, translationExercises } from '../words/content.js';
 import type { PreparedWord } from '../words/content.js';
@@ -116,8 +118,15 @@ export function createStudySessionRepository(
         for (const row of database.prepare("SELECT state FROM user_agent_study_session WHERE status <> 'completed'").all()) {
           const session = decode(row.state);
 
-          if (session?.grading) {
-            session.grading = false;
+          if (!session) {
+            continue;
+          }
+
+          const interrupted = session.grading;
+          session.grading = false;
+          const migrated = recoverLegacyReviewStage(session);
+
+          if (interrupted || migrated) {
             session.revision++;
             persist(session);
           }
@@ -372,7 +381,7 @@ export function createStudySessionRepository(
           session.clozeAnswers = command.answers;
           session.clozeGrades = [];
         } else {
-          if (session.grading || !['translation', 'feedback'].includes(session.stage)) {
+          if (session.grading || word.reviewContent || !['translation', 'feedback'].includes(session.stage)) {
             throw new RequestError(409, '当前无法提交翻译，请重新加载');
           }
 
@@ -406,7 +415,7 @@ export function createStudySessionRepository(
           if (!parsed.success || parsed.data.results.length !== ids.size ||
             new Set(parsed.data.results.map((item) => item.collocationId)).size !== ids.size ||
             parsed.data.results.some((item) => !ids.has(item.collocationId) || (!item.correct && !item.feedback.trim()))) {
-            throw new RequestError(502, 'AI 填空批改内容缺失、重复或格式无效，请重试');
+            throw new RequestError(502, '填空校验结果缺失、重复或格式无效，请重试');
           }
 
           if (!session.grading || session.stage !== 'cloze' || session.revision !== revision) {
@@ -441,7 +450,7 @@ export function createStudySessionRepository(
           throw new RequestError(502, 'AI 批改内容缺失、重复或格式无效，请重试');
         }
 
-        if (!session.grading || session.revision !== revision) {
+        if (word.reviewContent || !session.grading || session.revision !== revision) {
           throw new RequestError(409, '批改进度已变化，请重新加载');
         }
 

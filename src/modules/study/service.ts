@@ -4,15 +4,14 @@ import type { LearningTasks } from '../learning-tasks.js';
 import { RequestError } from '../../shared/request-error.js';
 import { currentWord, isClozeCommand } from './session.js';
 import type { GradingCommand, StudyAction, StudySession } from './session.js';
-import { createClozeGrader } from './cloze-grader.js';
-import type { ClozeGrader } from './cloze.js';
+import { gradeCloze } from './cloze.js';
 import type { TranslationGrader } from './translation-grader.js';
 
 export type GradingEvent = { type: 'progress' | 'done'; session: StudySession };
 
 export function createStudyService(
   repositories: Repositories, tasks: LearningTasks,
-  gradeTranslation: TranslationGrader, options: { gradingTimeoutMs?: number; clozeGrader?: ClozeGrader },
+  gradeTranslation: TranslationGrader, options: { gradingTimeoutMs?: number },
 ) {
   const { activeGrades } = tasks;
 
@@ -49,7 +48,7 @@ export function createStudyService(
             } else {
               onUpdate({ type: 'progress', session: started.session });
               const output = isClozeCommand(command) ?
-                await (options.clozeGrader ?? createClozeGrader())(currentWord(started.session), command.answers, controller.signal) :
+                gradeCloze(currentWord(started.session), command.answers) :
                 await gradeTranslation(currentWord(started.session), command.answers, controller.signal);
               controller.signal.throwIfAborted();
               const session = repositories.sessions.finishGrade(userId, command, started.session.revision, output);

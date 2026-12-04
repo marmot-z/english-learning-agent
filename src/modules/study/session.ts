@@ -199,6 +199,49 @@ export function validateAnswers(word: PreparedWord, answers: Record<string, stri
   }
 }
 
+export function hasCompleteClozeResults(session: StudySession): boolean {
+  const exercises = session.words[session.currentIndex]?.reviewContent?.clozeExercises;
+
+  return Boolean(exercises?.length && session.clozeGrades.length === exercises.length && exercises.every((exercise) =>
+    session.clozeAnswers[exercise.collocationId]?.length === exercise.answers.length &&
+    session.clozeAnswers[exercise.collocationId]?.every((answer) => answer.trim()) &&
+    session.clozeGrades.some((grade) => grade.collocationId === exercise.collocationId),
+  ));
+}
+
+export function recoverLegacyReviewStage(session: StudySession): boolean {
+  const exercises = session.words[session.currentIndex]?.reviewContent?.clozeExercises;
+
+  if (!exercises) {
+    return false;
+  }
+
+  const retiredStage = ['review_usage', 'translation', 'feedback'].includes(session.stage);
+
+  if (!retiredStage && !Object.keys(session.translations).length && !session.grades.length && !session.translationHints.length) {
+    return false;
+  }
+
+  if (retiredStage) {
+    session.stage = hasCompleteClozeResults(session) ? 'cloze_feedback' : 'cloze';
+    session.collocationIndex = 0;
+    session.lastAnswer = null;
+  }
+
+  session.translations = {};
+  session.grades = [];
+  session.translationHints = [];
+
+  if (retiredStage && session.stage === 'cloze') {
+    session.clozeGrades = [];
+    session.clozeAnswers = Object.fromEntries(exercises.map((exercise) => [
+      exercise.collocationId, exercise.answers.map((_, index) => session.clozeAnswers[exercise.collocationId]?.[index] ?? ''),
+    ]));
+  }
+
+  return true;
+}
+
 export function applyStudyAction(session: StudySession, action: StudyAction): { errors: number; completedTopicId: number | null } {
   const word = currentWord(session);
   let errors = 0;
@@ -212,6 +255,10 @@ export function applyStudyAction(session: StudySession, action: StudyAction): { 
 
   if (session.grading) {
     throw new RequestError(409, '正在批改，请稍候');
+  }
+
+  if (word.reviewContent && !['spelling', 'cloze', 'cloze_feedback'].includes(session.stage)) {
+    throw invalid();
   }
 
   switch (action.type) {
@@ -274,7 +321,7 @@ export function applyStudyAction(session: StudySession, action: StudyAction): { 
       break;
     }
     case 'previous': {
-      if (!['collocations', 'review_usage'].includes(session.stage) || session.collocationIndex === 0) {
+      if (session.stage !== 'collocations' || session.collocationIndex === 0) {
         throw invalid();
       }
 
@@ -286,20 +333,19 @@ export function applyStudyAction(session: StudySession, action: StudyAction): { 
       if (session.stage === 'basic') {
         session.stage = 'collocations';
       } else if (session.stage === 'cloze_feedback') {
-        session.collocationIndex = 0;
-        session.stage = session.clozeGrades.some((item) => !item.correct) ? 'review_usage' : 'translation';
-      } else if (session.stage === 'collocations' || session.stage === 'review_usage') {
+        if (!hasCompleteClozeResults(session)) {
+          throw invalid();
+        }
+
+        finishWord();
+      } else if (session.stage === 'collocations') {
         session.collocationIndex++;
 
         if (session.collocationIndex >= word.aiContent.collocations.length) {
-          session.stage = word.reviewContent ? 'translation' : 'spelling';
+          session.stage = 'spelling';
         }
       } else if (session.stage === 'feedback' && session.grades.length === translationExercises(word).length) {
-        if (word.reviewContent) {
-          finishWord();
-        } else {
-          session.stage = 'listening';
-        }
+        session.stage = 'listening';
       } else {
         throw invalid();
       }

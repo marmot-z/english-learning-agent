@@ -74,7 +74,7 @@ export interface PreparedWord {
 }
 
 export function translationExercises(word: PreparedWord): AiContent['exercises'] {
-  return word.reviewContent?.exercises ?? word.aiContent.exercises;
+  return word.reviewContent ? [] : word.aiContent.exercises;
 }
 
 export interface PreparationResult {

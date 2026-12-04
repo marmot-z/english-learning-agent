@@ -13,7 +13,6 @@ export const reviewContentSchema = z.object({
     (item) => item.parts.length === item.answers.length + 1 && item.parts.some((part) => part.trim()),
     '空位与答案数量不匹配',
   )).min(1).max(3),
-  exercises: z.array(z.object({ collocationId: text, chinese: text, referenceEn: text, hint: text })).min(1).max(3),
 });
 export type ReviewContent = z.infer<typeof reviewContentSchema>;
 export type ReviewGenerator = (details: WordDetails, source: AiContent, signal: AbortSignal) => Promise<unknown>;
@@ -54,23 +53,12 @@ export function validateReviewContent(value: unknown, source: AiContent): Review
   const matches = (items: { collocationId: string }[]) => items.length === ids.length &&
     new Set(items.map((item) => item.collocationId)).size === ids.length && items.every((item) => ids.includes(item.collocationId));
 
-  if (!matches(content.clozeExercises) || !matches(content.exercises)) {
+  if (!matches(content.clozeExercises)) {
     throw new Error('复习题须完整覆盖原搭配');
-  }
-
-  const normalize = (sentence: string) => sentence.toLowerCase().replace(/[\p{P}\p{Z}\s]/gu, '');
-  const previous = new Set([
-    ...source.collocations.map((item) => item.exampleEn), ...source.exercises.map((item) => item.referenceEn),
-    ...content.clozeExercises.map(clozeSentence),
-  ].map(normalize));
-
-  if (content.exercises.some((item) => previous.has(normalize(item.referenceEn)))) {
-    throw new Error('复习翻译题不能重复已有句子');
   }
 
   return {
     clozeExercises: ids.flatMap((id) => content.clozeExercises.filter((item) => item.collocationId === id)),
-    exercises: ids.flatMap((id) => content.exercises.filter((item) => item.collocationId === id)),
   };
 }
 

@@ -16,6 +16,7 @@ import { translationExercises } from '../src/modules/words/content.js';
 import { clozeSentence, reviewContentSchema, validateReviewContent } from '../src/modules/words/review.js';
 import type { ReviewContent } from '../src/modules/words/review.js';
 import type { ClozeCommand, StudyAction } from '../src/modules/study/session.js';
+import { gradeCloze as evaluateCloze, normalizeClozeAnswer } from '../src/modules/study/cloze.js';
 import type { HelperClient } from '../src/infrastructure/helper/client.js';
 
 function word(topicId: number, count = 2): PreparedWord {
@@ -46,10 +47,6 @@ function review(source = word(1)): ReviewContent {
       collocationId: item.collocationId, chinese: '我们去树林里散步。',
       parts: [`We went for walk number ${i} `, ' the ', '.'], answers: ['in', 'woods'],
     })),
-    exercises: source.aiContent.collocations.map((item, i) => ({
-      collocationId: item.collocationId, chinese: '我们明天在树林里野餐。',
-      referenceEn: `We will have picnic number ${i} in the woods tomorrow.`, hint: '注意地点表达',
-    })),
   };
 }
 
@@ -78,11 +75,11 @@ function fixture(t: TestContext, newCount = 0, reviewCount = 1) {
   const act = (payload: object) => repositories.sessions.action(1, { ...context(), ...payload } as StudyAction);
   const gradeCloze = (wrong = false) => {
     const session = repositories.sessions.current(1, 77)!;
-    const command: ClozeCommand = { ...context(), type: 'grade_cloze', answers: { u0: ['IN', 'wood'], u1: ['in', 'woods'] } };
+    const command: ClozeCommand = {
+      ...context(), type: 'grade_cloze', answers: { u0: ['IN', wrong ? 'wood' : ' WOODS！ '], u1: ['in', 'woods'] },
+    };
     const started = repositories.sessions.beginGrade(1, command);
-    const output = { results: session.words[0]!.aiContent.collocations.map((item, i) => ({
-      collocationId: item.collocationId, correct: !(wrong && i === 0), feedback: wrong && i === 0 ? '介词应为 in。' : '不应显示的正确批注',
-    })) };
+    const output = evaluateCloze(session.words[session.currentIndex]!, command.answers);
     const result = repositories.sessions.finishGrade(1, command, started.session.revision, output);
     return { command, result, output, revision: started.session.revision };
   };
@@ -132,23 +129,47 @@ test('review selection uses the Beijing boundary, skips corrupt history, preserv
   assert.deepEqual(f.session.reviewTopicIds, [1, 3, 4]);
 });
 
-test('review generation covers every original collocation and rejects duplicate sentences and malformed blanks', () => {
+test('review generation requires only cloze questions, covers every collocation and accepts legacy translation fields', () => {
   for (const count of [1, 2, 3]) {
     const source = word(1, count);
     const valid = review(source);
     assert.equal(validateReviewContent(valid, source.aiContent).clozeExercises.length, count);
+    assert.deepEqual(validateReviewContent({ ...valid, exercises: source.aiContent.exercises }, source.aiContent), valid);
+    assert.deepEqual(translationExercises({ ...source, reviewContent: valid }), []);
     const duplicate = structuredClone(valid);
-    duplicate.exercises[0]!.referenceEn = `  ${source.aiContent.collocations[0]!.exampleEn.toUpperCase()} `;
-    assert.throws(() => validateReviewContent(duplicate, source.aiContent));
-    duplicate.exercises[0]!.referenceEn = source.aiContent.exercises[0]!.referenceEn;
-    assert.throws(() => validateReviewContent(duplicate, source.aiContent));
-    duplicate.exercises[0]!.referenceEn = valid.clozeExercises[0]!.parts.map((part, i) => part + (valid.clozeExercises[0]!.answers[i] ?? '')).join('');
+    duplicate.clozeExercises.push(duplicate.clozeExercises[0]!);
     assert.throws(() => validateReviewContent(duplicate, source.aiContent));
     const missing = structuredClone(valid); missing.clozeExercises.pop();
     assert.throws(() => validateReviewContent(missing, source.aiContent));
     const malformed = structuredClone(valid); malformed.clozeExercises[0]!.parts.pop();
     assert.throws(() => validateReviewContent(malformed, source.aiContent));
   }
+});
+
+test('cloze comparison ignores case and every non-English character without tolerating word-form changes', () => {
+  assert.equal(normalizeClozeAnswer('  Don’t-1中 GO! '), 'dontgo');
+  const cases = [
+    ['visit', ' VISIT！ ', true], ['visit', 'v i-s1中it', true],
+    ["don't", 'DON’T', true], ['well-known', 'well known', true],
+    ['woods', 'wood', false], ['wants', 'want', false], ['visit', 'look', false],
+    ['visit', 'visiit', false], ['visit', '123！中文', false], ['visit', '', false],
+  ] as const;
+
+  for (const [expected, submitted, correct] of cases) {
+    const prepared = { ...word(1, 1), reviewContent: {
+      clozeExercises: [{ collocationId: 'u0', chinese: '填空', parts: ['We ', ' today.'], answers: [expected] }],
+    } };
+    const result = evaluateCloze(prepared, { u0: [submitted] }).results[0]!;
+    assert.equal(result.correct, correct, `${submitted} compared with ${expected}`);
+    assert.equal(result.feedback, correct ? '' : `第1空应填 ${expected}。`);
+  }
+
+  const prepared = { ...word(1), reviewContent: review() };
+  const result = evaluateCloze(prepared, { u0: ['at', 'wood'], u1: ['IN', 'woods。'] });
+  assert.deepEqual(result.results, [
+    { collocationId: 'u0', correct: false, feedback: '第1空应填 in。第2空应填 woods。' },
+    { collocationId: 'u1', correct: true, feedback: '' },
+  ]);
 });
 
 test('cloze generation accepts guided two-blank questions, three adjacent blanks, and four blanks separated by words', () => {
@@ -210,7 +231,7 @@ test('preparation generates once, snapshots old content, skips listening resourc
   assert.equal(f.session.revision, 1);
 });
 
-test('failed spelling retries, hinted answers require independent success, cloze errors review all usages, pure review creates no summary', async (t) => {
+test('failed spelling retries, hints require independent success and wrong cloze completes after confirmation without a summary', async (t) => {
   const f = fixture(t); f.start(); await f.prepare();
   assert.equal(f.act({ type: 'spell', answer: 'wrong' }).stage, 'spelling');
   f.act({ type: 'hint' });
@@ -223,11 +244,6 @@ test('failed spelling retries, hinted answers require independent success, cloze
   assert.throws(() => f.act({ type: 'save_draft', spelling: '', translations: {}, clozeAnswers: {} }), /阶段/);
   f.restart();
   assert.equal(f.session.clozeAnswers.u0?.[0], 'IN');
-  assert.equal(f.act({ type: 'next' }).stage, 'review_usage');
-  f.act({ type: 'next' }); f.restart();
-  assert.equal(f.session.collocationIndex, 1);
-  assert.equal(f.act({ type: 'next' }).stage, 'translation');
-  f.gradeTranslation();
   const next = { ...f.context(), type: 'next' as const };
   assert.equal(f.repositories.sessions.action(1, next).status, 'completed');
   f.repositories.sessions.action(1, next);
@@ -238,15 +254,14 @@ test('failed spelling retries, hinted answers require independent success, cloze
   assert.notEqual(record?.updated_at, '2026-01-01T00:00:00.000Z');
 });
 
-test('all-correct cloze bypasses usage review and mixed summaries contain only correctly mapped new-word evidence', async (t) => {
+test('all-correct cloze advances straight to a new word and mixed summaries contain only new-word evidence', async (t) => {
   const f = fixture(t, 1); f.start(); await f.prepare();
   const newWord = word(2);
   f.repositories.words.saveWordDetails(1, f.snapshot, newWord.details);
   f.repositories.words.saveWordAi(1, f.snapshot, 2, newWord.aiContent);
   f.repositories.sessions.savePreparedWord(1, f.snapshot, f.session.id, newWord);
   f.act({ type: 'spell', answer: 'wood' }); f.gradeCloze();
-  assert.equal(f.act({ type: 'next' }).stage, 'translation');
-  f.gradeTranslation(); assert.equal(f.act({ type: 'next' }).stage, 'basic');
+  assert.equal(f.act({ type: 'next' }).stage, 'basic');
   f.act({ type: 'next' }); f.act({ type: 'next' }); f.act({ type: 'next' });
   f.act({ type: 'spell', answer: 'wood' }); f.gradeTranslation();
   f.act({ type: 'next' }); f.act({ type: 'skip', reason: 'missing_resource' });
@@ -268,6 +283,55 @@ test('incomplete or malformed cloze submissions preserve progress; restart relea
   assert.equal(f.database.prepare('SELECT error_count FROM user_agent_word_learning WHERE topic_id = 1').get()?.error_count, 0);
 });
 
+for (const stage of ['review_usage', 'translation', 'feedback']) {
+  test(`legacy review ${stage} resumes at saved cloze feedback without rewriting counters`, async (t) => {
+    const f = fixture(t); f.start(); await f.prepare(); f.act({ type: 'spell', answer: 'wood' }); f.gradeCloze(true);
+    const legacy = { ...f.session, stage, translations: { u0: 'Old translation.' }, translationHints: ['u0'] };
+    const saved = structuredClone(legacy.clozeGrades);
+    f.database.prepare('UPDATE user_agent_study_session SET state = ?').run(JSON.stringify(legacy));
+    const before = f.database.prepare('SELECT learning_count, error_count, updated_at FROM user_agent_word_learning WHERE topic_id = 1').get();
+    f.restart();
+    assert.equal(f.session.stage, 'cloze_feedback');
+    assert.equal(f.session.revision, legacy.revision + 1);
+    assert.deepEqual(f.session.clozeGrades, saved);
+    assert.deepEqual(f.session.clozeAnswers, legacy.clozeAnswers);
+    assert.deepEqual(f.session.translations, {});
+    assert.deepEqual(f.session.translationHints, []);
+    assert.deepEqual(f.database.prepare('SELECT learning_count, error_count, updated_at FROM user_agent_word_learning WHERE topic_id = 1').get(), before);
+    f.restart();
+    assert.equal(f.session.revision, legacy.revision + 1);
+    assert.equal(f.act({ type: 'next' }).status, 'completed');
+    assert.equal(f.database.prepare('SELECT learning_count FROM user_agent_word_learning WHERE topic_id = 1').get()?.learning_count, 2);
+  });
+
+  test(`legacy review ${stage} with incomplete results returns to cloze and preserves partial input`, async (t) => {
+    const f = fixture(t); f.start(); await f.prepare(); f.act({ type: 'spell', answer: 'wood' });
+    const legacy = { ...f.session, stage, clozeAnswers: { u0: ['IN'], u1: ['in', 'woods'] } };
+    f.database.prepare('UPDATE user_agent_study_session SET state = ?').run(JSON.stringify(legacy));
+    assert.throws(() => f.repositories.sessions.beginGrade(1, { ...f.context(), answers: { u0: 'No translation.' } }), /无法提交翻译/);
+    f.restart();
+    assert.equal(f.session.stage, 'cloze');
+    assert.deepEqual(f.session.clozeAnswers, { u0: ['IN', ''], u1: ['in', 'woods'] });
+    assert.deepEqual(f.session.clozeGrades, []);
+    assert.throws(() => f.act({ type: 'next' }), /阶段/);
+    f.gradeCloze();
+    assert.equal(f.act({ type: 'next' }).status, 'completed');
+  });
+}
+
+test('legacy review spelling drafts drop translation fields once and preserve spelling feedback', async (t) => {
+  const f = fixture(t); f.start(); await f.prepare(); f.act({ type: 'spell', answer: 'wrong' });
+  const legacy = { ...f.session, translations: { u0: '', u1: '' } };
+  f.database.prepare('UPDATE user_agent_study_session SET state = ?').run(JSON.stringify(legacy));
+  f.restart();
+  assert.equal(f.session.stage, 'spelling');
+  assert.equal(f.session.lastAnswer, 'incorrect');
+  assert.equal(f.session.revision, legacy.revision + 1);
+  assert.deepEqual(f.session.translations, {});
+  f.act({ type: 'save_draft', spelling: 'wo', translations: {} });
+  assert.equal(f.session.spelling, 'wo');
+});
+
 async function listen(server: Server) {
   server.listen(0, '127.0.0.1'); await once(server, 'listening');
   const address = server.address(); assert.ok(address && typeof address !== 'string');
@@ -277,10 +341,9 @@ async function listen(server: Server) {
 test('HTTP cloze grading is a separate authenticated stream with idempotent receipts and no translation call', async (t) => {
   const f = fixture(t); f.start(); await f.prepare(); f.act({ type: 'spell', answer: 'wood' });
   const helper = createServer((_, response) => response.end(JSON.stringify({ code: 200, data: { user: { id: 1 } } })));
-  const base = await listen(helper); let calls = 0;
+  const base = await listen(helper); let translationCalls = 0;
   const agent = createAgentServer(new URL(base), f.repositories, {
-    clozeGrader: async (_, answers) => { calls++; return { results: Object.keys(answers).map((id) => ({ collocationId: id, correct: true, feedback: '' })) }; },
-    translationGrader: async () => { throw Error('translation should not run'); },
+    translationGrader: async () => { translationCalls++; throw Error('translation should not run'); },
   });
   const url = await listen(agent);
   t.after(async () => { await new Promise<void>((resolve) => agent.close(() => resolve())); await new Promise<void>((resolve) => helper.close(() => resolve())); });
@@ -289,9 +352,14 @@ test('HTTP cloze grading is a separate authenticated stream with idempotent rece
     const result = await fetch(`${url}/api/learning-agent/profile/study-session/grade-cloze`, {
       method: 'POST', headers: { access_token: 'test', 'content-type': 'application/json' }, body: JSON.stringify(command),
     });
-    assert.equal(result.status, 200); assert.match(await result.text(), /event: done/);
+    assert.equal(result.status, 200);
+    const body = await result.text();
+    assert.match(body, /event: done/);
+    assert.match(body, /第2空应填 woods/);
   }
-  assert.equal(calls, 1);
+  assert.equal(translationCalls, 0);
+  assert.deepEqual(f.session.clozeGrades.map((grade) => grade.correct), [false, true]);
+  assert.equal(f.database.prepare('SELECT error_count FROM user_agent_word_learning WHERE topic_id = 1').get()?.error_count, 1);
 });
 
 test('review audio exceptions can skip spelling without counting an error', async (t) => {
